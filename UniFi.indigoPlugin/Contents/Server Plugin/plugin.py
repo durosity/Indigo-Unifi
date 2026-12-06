@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.14
+# Version: 3.12.22
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -28,7 +28,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
 
 
@@ -36,7 +36,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.14"
+PLUGIN_VERSION       = "3.12.22"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -916,6 +916,55 @@ class UnifiNetworkAPI:
         gateway, with an optional kill switch)."""
         result = self._legacy_request("GET", f"/proxy/network/v2/api/site/{self.site}/trafficroutes")
         return result if isinstance(result, list) else []
+
+    def get_matter_nodes(self):
+        """[V2] Get all Matter nodes UniFi's Thread border router has
+        commissioned (UniFi Network 11+, confirmed live). Deliberately
+        read-only, and deliberately narrow in scope: this reports whether
+        UniFi's own Thread network side thinks a device is commissioned
+        and healthy - it does NOT make UniFi a Matter controller, doesn't
+        read or write the device's actual clusters/state, and isn't a
+        substitute for a real Matter/Thread plugin. It's a second,
+        independent data point for telling "Thread/network problem"
+        apart from "device/cluster problem" when a Matter device is
+        misbehaving - nothing more.
+
+        `setup_code` (the pairing code) is confirmed present in the raw
+        response - callers must never log or expose it; see
+        get_alarm_profiles()-style redaction precedent elsewhere in this
+        file for sensitive-field handling."""
+        result = self._legacy_request("GET", f"/proxy/network/v2/api/site/{self.site}/matter/nodes")
+        return result if isinstance(result, list) else []
+
+    def get_thread_border_routers(self):
+        """[V2] Get every Thread border router (confirmed live, UniFi
+        Network 11+) - flattened from `/thread-networks`, which actually
+        returns a list of Thread mesh networks each containing their own
+        `border_routers` array; a border router (e.g. a HomePod) is what
+        this plugin tracks individually, not the network as a whole, so
+        the nesting is flattened here rather than in every caller.
+
+        This is the infrastructure layer underneath Matter Node
+        (get_matter_nodes()): that reports a device's own commissioning
+        status, this reports whether the border router carrying its
+        Thread mesh is actually reachable. A border router going
+        offline/stale explains a Matter device misbehaving for a reason
+        that has nothing to do with the device itself - complementary
+        data, not overlapping."""
+        try:
+            networks = self._legacy_request("GET", f"/proxy/network/v2/api/site/{self.site}/thread-networks")
+        except Exception:
+            return []
+        if not isinstance(networks, list):
+            return []
+        routers = []
+        for net in networks:
+            network_name = net.get("name", "")
+            for br in (net.get("border_routers") or []):
+                br = dict(br)
+                br["_network_name"] = network_name  # which Thread mesh this router belongs to
+                routers.append(br)
+        return routers
 
     def set_traffic_route_enabled(self, route_id, enabled):
         """[V2] Enable/disable a traffic route - same full-record-update
@@ -2951,6 +3000,75 @@ class Plugin(indigo.PluginBase):
         if self.debug:
             self.logger.debug(f"Trigger stopped: {trigger.name}")
 
+    def _apply_device_states(self, dev, states):
+        """Write only the states that actually changed, in a single
+        updateStatesOnServer() call (3.12.22). Added after the user
+        measured (via SQL Logger history) that this plugin was writing
+        each state with its own separate updateStateOnServer() call, so
+        one refresh or event became several separate Indigo writes in the
+        same second - contributing to the Indigo client locking up.
+
+        This is now the ONE place every state write in this file should
+        go through: build a list of {"key", "value", "uiValue"?} dicts as
+        before, then call this instead of dev.updateStatesOnServer(...)
+        or individual dev.updateStateOnServer(...) calls directly.
+
+        Compares each entry's "value" against dev.states.get(key) - the
+        same comparison the user asked for - and drops anything that
+        matches, so a refresh that found nothing new sends nothing at
+        all. A genuinely new value is still sent immediately, in the
+        same single batched call as every other state that also changed
+        this refresh - nothing about responsiveness changes, only the
+        volume of redundant writes.
+        """
+        if not states:
+            return
+        changed = [s for s in states if dev.states.get(s.get("key")) != s.get("value")]
+        if not changed:
+            return
+        try:
+            dev.updateStatesOnServer(changed)
+        except Exception as e:
+            if self.debug:
+                self.logger.debug(f"_apply_device_states({dev.name}) failed: {e}")
+
+    def _apply_countdown_state(self, dev, key, seconds_remaining, force=False):
+        """For a "time remaining" / countdown-style state specifically
+        (3.12.22, requested alongside _apply_device_states above) -
+        searched this codebase thoroughly (by state name and by "seconds"
+        in Devices.xml labels) and found no existing state matching this
+        pattern, so nothing currently calls this. Built as ready
+        infrastructure for if/when one is added, rather than left
+        unhandled.
+
+        Converts seconds_remaining to whole minutes for the DISPLAYED
+        state (never seconds - a per-second countdown is exactly the
+        write-storm pattern this version fixes elsewhere) and throttles
+        the actual Indigo write to at most once per 30s per device+key,
+        tracked in self._countdown_last_write (never reset elsewhere, so
+        this persists for the plugin's own runtime). The caller's own
+        internal timing/comparison logic is expected to keep using the
+        exact seconds_remaining value it already has - only the state
+        actually SENT to Indigo is rounded/throttled here, nothing about
+        the underlying decision-making.
+
+        Pass force=True to bypass the throttle for a real transition
+        (e.g. the countdown just started, or just reached zero) - same
+        "real changes go out immediately" principle as
+        _apply_device_states, just expressed as an explicit override here
+        since a countdown's own value changes every second by design and
+        can't rely on a plain diff to tell "real change" apart from
+        "just ticked down"."""
+        if not hasattr(self, "_countdown_last_write"):
+            self._countdown_last_write = {}
+        throttle_key = (dev.id, key)
+        now = time.time()
+        if not force and now - self._countdown_last_write.get(throttle_key, 0) < 30:
+            return
+        self._countdown_last_write[throttle_key] = now
+        minutes = max(0, int(seconds_remaining) // 60)
+        self._apply_device_states(dev, [{"key": key, "value": minutes}])
+
     def _fire_trigger(self, event_id, device):
         """Fire any user triggers matching this event/device combination."""
         for trigger in indigo.triggers.iter("self"):
@@ -3007,6 +3125,10 @@ class Plugin(indigo.PluginBase):
             self._setup_door_link(dev)
         elif type_id == "firewallPolicy":
             self._setup_firewallpolicy_link(dev)
+        elif type_id == "matterNode":
+            self._setup_matternode_link(dev)
+        elif type_id == "threadBorderRouter":
+            self._setup_threadrouter_link(dev)
         elif type_id == "trafficRoute":
             self._setup_trafficroute_link(dev)
         elif type_id == "portForward":
@@ -3070,8 +3192,8 @@ class Plugin(indigo.PluginBase):
 
             if not address:
                 self.logger.error(f"{dev.name}: Controller address is empty")
-                dev.updateStateOnServer("status", "Error: Missing address")
-                dev.updateStateOnServer("connected", False)
+                self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing address"}])
+                self._apply_device_states(dev, [{"key": "connected", "value": False}])
                 return
 
             self.logger.info(f"{dev.name}: Connecting to {address}:{port}")
@@ -3097,6 +3219,8 @@ class Plugin(indigo.PluginBase):
                 "wlans":               {},
                 "alarm_profiles":      {},
                 "package_cameras":     {},
+                "matter_nodes":        {},
+                "thread_routers":      {},
                 "fan_device":           None,
                 "stats_interval_sec":   max(60, stats_interval),
                 "sanity_interval_sec":  max(0,  sanity_interval),  # 0 = off
@@ -3291,8 +3415,8 @@ class Plugin(indigo.PluginBase):
             # its own IP and credentials. See _start_drive_controller().
 
             self.controllers[dev.id] = controller
-            dev.updateStateOnServer("status", "Connected")
-            dev.updateStateOnServer("connected", True)
+            self._apply_device_states(dev, [{"key": "status", "value": "Connected"}])
+            self._apply_device_states(dev, [{"key": "connected", "value": True}])
 
             # Trigger initial state population
             controller["last_stats_at"]  = 0
@@ -3306,8 +3430,8 @@ class Plugin(indigo.PluginBase):
             self.logger.error(f"{dev.name}: Connection error: {e}")
             if self.debug:
                 self.logger.error(traceback.format_exc())
-            dev.updateStateOnServer("status", f"Error: {e}")
-            dev.updateStateOnServer("connected", False)
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+            self._apply_device_states(dev, [{"key": "connected", "value": False}])
 
     def _stop_controller(self, controller_id):
         controller = self.controllers.get(controller_id)
@@ -3326,8 +3450,10 @@ class Plugin(indigo.PluginBase):
                 pass
         dev = controller["device"]
         try:
-            dev.updateStateOnServer("status", "Disconnected")
-            dev.updateStateOnServer("connected", False)
+            self._apply_device_states(dev, [
+                {"key": "status", "value": "Disconnected"},
+                {"key": "connected", "value": False},
+            ])
         except Exception:
             pass
         self.controllers.pop(controller_id, None)
@@ -3358,14 +3484,14 @@ class Plugin(indigo.PluginBase):
 
             if not address:
                 self.logger.error(f"{dev.name}: UNAS address is empty")
-                dev.updateStateOnServer("status", "Error: Missing address")
-                dev.updateStateOnServer("connected", False)
+                self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing address"}])
+                self._apply_device_states(dev, [{"key": "connected", "value": False}])
                 return
 
             if not api_key and not (legacy_user and legacy_pass):
                 self.logger.error(f"{dev.name}: Either API key or username/password is required")
-                dev.updateStateOnServer("status", "Error: Missing credentials")
-                dev.updateStateOnServer("connected", False)
+                self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing credentials"}])
+                self._apply_device_states(dev, [{"key": "connected", "value": False}])
                 return
 
             self.logger.info(f"{dev.name}: Connecting to UNAS at {address}:{port}")
@@ -3397,6 +3523,8 @@ class Plugin(indigo.PluginBase):
                 "wlans":               {},
                 "alarm_profiles":      {},
                 "package_cameras":     {},
+                "matter_nodes":        {},
+                "thread_routers":      {},
                 "is_drive_controller":  True,
             }
 
@@ -3413,18 +3541,18 @@ class Plugin(indigo.PluginBase):
                 self.logger.info(f"{dev.name}: UNAS OK ({auth_label})")
             except UnifiAuthError as e:
                 self.logger.error(f"{dev.name}: UNAS auth failed: {e}")
-                dev.updateStateOnServer("status", "Error: Auth failed")
-                dev.updateStateOnServer("connected", False)
+                self._apply_device_states(dev, [{"key": "status", "value": "Error: Auth failed"}])
+                self._apply_device_states(dev, [{"key": "connected", "value": False}])
                 return
             except UnifiAPIError as e:
                 self.logger.error(f"{dev.name}: UNAS unavailable: {e}")
-                dev.updateStateOnServer("status", "Error: Unavailable")
-                dev.updateStateOnServer("connected", False)
+                self._apply_device_states(dev, [{"key": "status", "value": "Error: Unavailable"}])
+                self._apply_device_states(dev, [{"key": "connected", "value": False}])
                 return
 
             self.controllers[dev.id] = controller
-            dev.updateStateOnServer("status", "Connected")
-            dev.updateStateOnServer("connected", True)
+            self._apply_device_states(dev, [{"key": "status", "value": "Connected"}])
+            self._apply_device_states(dev, [{"key": "connected", "value": True}])
 
             # Set up SSH client for fan control (if enabled in config)
             ssh_enabled  = bool(dev.pluginProps.get("sshEnabled", False))
@@ -3474,8 +3602,10 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.error(traceback.format_exc())
             try:
-                dev.updateStateOnServer("status", f"Error: {e}")
-                dev.updateStateOnServer("connected", False)
+                self._apply_device_states(dev, [
+                    {"key": "status", "value": f"Error: {e}"},
+                    {"key": "connected", "value": False},
+                ])
             except Exception:
                 pass
 
@@ -3506,6 +3636,10 @@ class Plugin(indigo.PluginBase):
                 self._setup_door_link(dev)
             elif type_id == "firewallPolicy":
                 self._setup_firewallpolicy_link(dev)
+            elif type_id == "matterNode":
+                self._setup_matternode_link(dev)
+            elif type_id == "threadBorderRouter":
+                self._setup_threadrouter_link(dev)
             elif type_id == "trafficRoute":
                 self._setup_trafficroute_link(dev)
             elif type_id == "portForward":
@@ -3539,13 +3673,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         camera_id = dev.pluginProps.get("cameraId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Protect not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
             return
         if not camera_id:
-            dev.updateStateOnServer("status", "Error: Missing camera ID")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing camera ID"}])
             return
         controller["cameras"][camera_id] = dev.id
         # refresh=False: the controller already did a bulk refresh_cache()
@@ -3565,13 +3699,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         sensor_id = dev.pluginProps.get("sensorId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Protect not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
             return
         if not sensor_id:
-            dev.updateStateOnServer("status", "Error: Missing sensor ID")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing sensor ID"}])
             return
         controller["sensors"][sensor_id] = dev.id
         # See the matching comment in _setup_camera_link - same reasoning.
@@ -3581,13 +3715,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         mac = dev.pluginProps.get("deviceMac", "").lower()
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "network_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Network not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
             return
         if not mac:
-            dev.updateStateOnServer("status", "Error: Missing MAC")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing MAC"}])
             return
         controller["network_devices"][mac] = dev.id
         self._update_netdev_states(cid, mac)
@@ -3600,13 +3734,13 @@ class Plugin(indigo.PluginBase):
         except (TypeError, ValueError):
             port_num = 0
         if not controller:
-            dev.updateStateOnServer("portName", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "portName", "value": "Waiting for controller"}])
             return
         if "network_api" not in controller:
-            dev.updateStateOnServer("portName", "Error: Network not enabled")
+            self._apply_device_states(dev, [{"key": "portName", "value": "Error: Network not enabled"}])
             return
         if not mac or port_num <= 0:
-            dev.updateStateOnServer("portName", "Error: Missing config")
+            self._apply_device_states(dev, [{"key": "portName", "value": "Error: Missing config"}])
             return
         controller["ports"][f"{mac}:{port_num}"] = dev.id
         self._update_port_states(cid, mac, port_num)
@@ -3615,13 +3749,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         mac = dev.pluginProps.get("clientMac", "").lower()
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "network_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Network not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
             return
         if not mac:
-            dev.updateStateOnServer("status", "Error: Missing MAC")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing MAC"}])
             return
         controller["clients"][mac] = dev.id
         self._update_client_states(cid, mac)
@@ -3630,13 +3764,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         door_id = dev.pluginProps.get("doorId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "access_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Access not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Access not enabled"}])
             return
         if not door_id:
-            dev.updateStateOnServer("status", "Error: Missing door ID")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing door ID"}])
             return
 
         # Migration: devices created before this was added won't have it in
@@ -3655,17 +3789,153 @@ class Plugin(indigo.PluginBase):
         controller["doors"][door_id] = dev.id
         self._update_door_states(cid, door_id)
 
+    def _setup_matternode_link(self, dev):
+        cid, controller = self._get_controller(dev)
+        node_id = dev.pluginProps.get("nodeId", "")
+        if not controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
+            return
+        if "network_api" not in controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
+            return
+        if not node_id:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No Matter node selected"}])
+            return
+        controller["matter_nodes"][node_id] = dev.id
+        self._update_matternode_states(cid, node_id)
+
+    def _update_matternode_states(self, controller_id, node_id):
+        """Read-only Thread/network commissioning status - see the device
+        type's own notes in Devices.xml for what this is and (more
+        importantly) what it deliberately isn't."""
+        controller = self.controllers.get(controller_id)
+        if not controller:
+            return
+        dev_id = controller.get("matter_nodes", {}).get(node_id)
+        if not dev_id or dev_id not in indigo.devices:
+            return
+        dev = indigo.devices[dev_id]
+        api = controller.get("network_api")
+        if not api:
+            return
+        try:
+            nodes = api.get_matter_nodes()
+        except Exception as e:
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+            return
+        node = next((n for n in nodes if str(n.get("node_id", "")) == str(node_id)), None)
+        if not node:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Node not found (deleted/un-commissioned?)"}])
+            return
+
+        status = node.get("status", "UNKNOWN")
+        is_healthy = (status == "COMMISSIONED")
+        was_healthy = bool(dev.states.get("onOffState", False))
+
+        finished_ms = node.get("finished_at")
+        last_commissioned = ""
+        if finished_ms:
+            try:
+                last_commissioned = datetime.fromtimestamp(int(finished_ms) / 1000).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+
+        states = [
+            {"key": "nodeName",         "value": node.get("display_name") or node.get("name", "Unknown")},
+            {"key": "status",           "value": status},
+            {"key": "channel",          "value": int(node.get("channel") or 0)},
+            {"key": "controllerVendor", "value": node.get("controller_vendor_raw") or ""},
+            {"key": "clientMac",        "value": node.get("client_id") or ""},
+            {"key": "errorCode",        "value": node.get("error_code") or ""},
+            {"key": "lastCommissioned", "value": last_commissioned},
+            {"key": "onOffState", "value": is_healthy, "uiValue": "Healthy" if is_healthy else status},
+        ]
+        try:
+            self._apply_device_states(dev, states)
+        except Exception as e:
+            if self.debug:
+                self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
+
+        if was_healthy and not is_healthy:
+            self._fire_trigger("matterNodeDroppedOffThread", dev)
+
+    def _setup_threadrouter_link(self, dev):
+        cid, controller = self._get_controller(dev)
+        router_mac = dev.pluginProps.get("routerMac", "")
+        if not controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
+            return
+        if "network_api" not in controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
+            return
+        if not router_mac:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No border router selected"}])
+            return
+        controller["thread_routers"][router_mac] = dev.id
+        self._update_threadrouter_states(cid, router_mac)
+
+    def _update_threadrouter_states(self, controller_id, router_mac):
+        """Read-only Thread border router reachability - see the device
+        type's own notes in Devices.xml for what this is and isn't."""
+        controller = self.controllers.get(controller_id)
+        if not controller:
+            return
+        dev_id = controller.get("thread_routers", {}).get(router_mac)
+        if not dev_id or dev_id not in indigo.devices:
+            return
+        dev = indigo.devices[dev_id]
+        api = controller.get("network_api")
+        if not api:
+            return
+        try:
+            routers = api.get_thread_border_routers()
+        except Exception as e:
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+            return
+        router = next((r for r in routers if r.get("mac", "") == router_mac), None)
+        if not router:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Border router not found (offline/removed?)"}])
+            return
+
+        is_fresh = bool(router.get("fresh", False))
+        was_fresh = bool(dev.states.get("onOffState", False))
+
+        last_seen_ms = router.get("last_seen_at")
+        last_seen = ""
+        if last_seen_ms:
+            try:
+                last_seen = datetime.fromtimestamp(int(last_seen_ms) / 1000).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
+
+        states = [
+            {"key": "routerName",  "value": router.get("name") or router.get("host", "Unknown")},
+            {"key": "networkName", "value": router.get("_network_name", "")},
+            {"key": "ipAddress",   "value": router.get("ip", "")},
+            {"key": "model",       "value": router.get("model_name", "")},
+            {"key": "lastSeen",    "value": last_seen},
+            {"key": "onOffState", "value": is_fresh, "uiValue": "Online" if is_fresh else "Offline"},
+        ]
+        try:
+            self._apply_device_states(dev, states)
+        except Exception as e:
+            if self.debug:
+                self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
+
+        if was_fresh and not is_fresh:
+            self._fire_trigger("threadBorderRouterOffline", dev)
+
     def _setup_firewallpolicy_link(self, dev):
         cid, controller = self._get_controller(dev)
         policy_id = dev.pluginProps.get("policyId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "network_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Network not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
             return
         if not policy_id:
-            dev.updateStateOnServer("status", "Error: No policy selected")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No policy selected"}])
             return
         controller["firewall_policies"][policy_id] = dev.id
         self._update_firewallpolicy_states(cid, policy_id)
@@ -3684,11 +3954,11 @@ class Plugin(indigo.PluginBase):
         try:
             policies = api.get_firewall_policies()
         except Exception as e:
-            dev.updateStateOnServer("status", f"Error: {e}")
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
             return
         policy = next((p for p in policies if p.get("_id") == policy_id), None)
         if not policy:
-            dev.updateStateOnServer("status", "Error: Policy not found (deleted?)")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Policy not found (deleted?)"}])
             return
 
         is_enabled = bool(policy.get("enabled", False))
@@ -3713,7 +3983,7 @@ class Plugin(indigo.PluginBase):
              "uiValue": "Enabled" if is_enabled else "Disabled"},
         ]
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -3722,13 +3992,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         route_id = dev.pluginProps.get("routeId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "network_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Network not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
             return
         if not route_id:
-            dev.updateStateOnServer("status", "Error: No route selected")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No route selected"}])
             return
         controller["traffic_routes"][route_id] = dev.id
         self._update_trafficroute_states(cid, route_id)
@@ -3747,11 +4017,11 @@ class Plugin(indigo.PluginBase):
         try:
             routes = api.get_traffic_routes()
         except Exception as e:
-            dev.updateStateOnServer("status", f"Error: {e}")
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
             return
         route = next((r for r in routes if r.get("_id") == route_id), None)
         if not route:
-            dev.updateStateOnServer("status", "Error: Route not found (deleted?)")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Route not found (deleted?)"}])
             return
 
         is_enabled = bool(route.get("enabled", False))
@@ -3764,7 +4034,7 @@ class Plugin(indigo.PluginBase):
              "uiValue": "Enabled" if is_enabled else "Disabled"},
         ]
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -3773,13 +4043,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         forward_id = dev.pluginProps.get("forwardId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "network_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Network not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
             return
         if not forward_id:
-            dev.updateStateOnServer("status", "Error: No rule selected")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No rule selected"}])
             return
         controller["port_forwards"][forward_id] = dev.id
         self._update_portforward_states(cid, forward_id)
@@ -3798,11 +4068,11 @@ class Plugin(indigo.PluginBase):
         try:
             forwards = api.get_port_forwards()
         except Exception as e:
-            dev.updateStateOnServer("status", f"Error: {e}")
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
             return
         fwd = next((f for f in forwards if f.get("_id") == forward_id), None)
         if not fwd:
-            dev.updateStateOnServer("status", "Error: Rule not found (deleted?)")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Rule not found (deleted?)"}])
             return
 
         is_enabled = bool(fwd.get("enabled", False))
@@ -3817,7 +4087,7 @@ class Plugin(indigo.PluginBase):
              "uiValue": "Enabled" if is_enabled else "Disabled"},
         ]
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -3826,13 +4096,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         wlan_id = dev.pluginProps.get("wlanId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "network_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Network not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
             return
         if not wlan_id:
-            dev.updateStateOnServer("status", "Error: No WLAN selected")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No WLAN selected"}])
             return
         controller["wlans"][wlan_id] = dev.id
         self._update_wlan_states(cid, wlan_id)
@@ -3851,11 +4121,11 @@ class Plugin(indigo.PluginBase):
         try:
             wlans = api.get_wlans()
         except Exception as e:
-            dev.updateStateOnServer("status", f"Error: {e}")
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
             return
         wlan = next((w for w in wlans if w.get("_id") == wlan_id), None)
         if not wlan:
-            dev.updateStateOnServer("status", "Error: WLAN not found (deleted?)")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: WLAN not found (deleted?)"}])
             return
 
         is_enabled = bool(wlan.get("enabled", False))
@@ -3868,7 +4138,7 @@ class Plugin(indigo.PluginBase):
              "uiValue": "Enabled" if is_enabled else "Disabled"},
         ]
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -3877,13 +4147,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         profile_id = dev.pluginProps.get("armProfileId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Protect not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
             return
         if not profile_id:
-            dev.updateStateOnServer("status", "Error: No profile selected")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No profile selected"}])
             return
         controller["alarm_profiles"][profile_id] = dev.id
         self._update_alarmprofile_states(cid, profile_id)
@@ -3941,7 +4211,7 @@ class Plugin(indigo.PluginBase):
              "uiValue": "Armed" if is_armed_to_this else "Disarmed"},
         ]
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -3976,13 +4246,13 @@ class Plugin(indigo.PluginBase):
         cid, controller = self._get_controller(dev)
         parent_dev_id = dev.pluginProps.get("parentCameraId", "")
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Protect not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
             return
         if not parent_dev_id:
-            dev.updateStateOnServer("status", "Error: No parent camera selected")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No parent camera selected"}])
             return
         controller["package_cameras"][parent_dev_id] = dev.id
         self._update_packagecam_states(cid, parent_dev_id)
@@ -4007,12 +4277,12 @@ class Plugin(indigo.PluginBase):
         api = controller.get("protect_api")
         parent_id_int = int(parent_dev_id) if str(parent_dev_id).isdigit() else None
         if not api or parent_id_int not in indigo.devices:
-            dev.updateStateOnServer("status", "Error: Parent camera device not found")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Parent camera device not found"}])
             return
         parent_dev = indigo.devices[parent_id_int]
         cam_id = parent_dev.pluginProps.get("cameraId", "")
         if not cam_id:
-            dev.updateStateOnServer("status", "Error: Parent camera has no cameraId")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Parent camera has no cameraId"}])
             return
 
         states = []
@@ -4047,7 +4317,7 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"get_rtsps_streams for package camera failed: {e}")
 
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -4055,10 +4325,10 @@ class Plugin(indigo.PluginBase):
     def _setup_fan_link(self, dev):
         cid, controller = self._get_controller(dev)
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "drive_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Drive not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Drive not enabled"}])
             return
         controller["fan_device"] = dev.id
         self._update_fan_states(cid)
@@ -4066,15 +4336,15 @@ class Plugin(indigo.PluginBase):
     def _setup_pool_link(self, dev):
         cid, controller = self._get_controller(dev)
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "drive_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Drive not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Drive not enabled"}])
             return
         controller.setdefault("pool_devices", {})
         key = dev.pluginProps.get("poolKey", "")
         if not key:
-            dev.updateStateOnServer("status", "Error: Missing pool key")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing pool key"}])
             return
         controller["pool_devices"][key] = dev.id
         self._update_pool_states(cid, key)
@@ -4082,15 +4352,15 @@ class Plugin(indigo.PluginBase):
     def _setup_disk_link(self, dev):
         cid, controller = self._get_controller(dev)
         if not controller:
-            dev.updateStateOnServer("status", "Waiting for controller")
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "drive_api" not in controller:
-            dev.updateStateOnServer("status", "Error: Drive not enabled")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Drive not enabled"}])
             return
         controller.setdefault("disk_devices", {})
         key = dev.pluginProps.get("diskKey", "")
         if not key:
-            dev.updateStateOnServer("status", "Error: Missing disk key")
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing disk key"}])
             return
         controller["disk_devices"][key] = dev.id
         self._update_disk_states(cid, key)
@@ -4209,15 +4479,15 @@ class Plugin(indigo.PluginBase):
             dev = indigo.devices[dev_id]
             was_live = bool(dev.states.get("eventFeedLive", False))
             if is_live == was_live:
-                continue  # no change - don't rewrite states every 5s for nothing
-            dev.updateStateOnServer("eventFeedLive", is_live)
+                continue  # no change - don't even build a list every 5s for nothing
+            states = [{"key": "eventFeedLive", "value": is_live}]
             if not is_live:
                 for key in live_driven_keys:
-                    if key in dev.states and dev.states.get(key):
-                        dev.updateStateOnServer(key, False)
+                    states.append({"key": key, "value": False})
                 # onOffState mirrors motionDetected's Detected/Clear
                 # convention (3.11.1) - clear it the same way on a drop.
-                dev.updateStateOnServer("onOffState", False, uiValue="Clear")
+                states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
+            self._apply_device_states(dev, states)
 
     def _poll_controller(self, controller_id, now):
         controller = self.controllers.get(controller_id)
@@ -4299,15 +4569,10 @@ class Plugin(indigo.PluginBase):
                 except Exception as e:
                     if self.debug:
                         self.logger.debug(f"Fan stats refresh error: {e}")
-            # Daily check: if fan control was deployed but its marker file is
-            # now missing (UniFi OS update wiped /etc), silently redeploy.
-            # Triggered only when the user has opted in via the controller
-            # config tickbox (default on).
-            try:
-                self._check_fan_control_deployment(controller_id)
-            except Exception as e:
-                if self.debug:
-                    self.logger.debug(f"Fan control deployment check error: {e}")
+            # Auto-redeploy (3.12.21) now happens inside _update_drive_states
+            # itself, as part of its existing 5-minute deployment-status
+            # check - see _maybe_auto_redeploy_fan_control's docstring for
+            # why this moved off a separate once-a-day schedule.
 
         # Protect: cameras have a lot of stats (recording/bitrate/voltage). WebSocket
         # handles motion/smart events; this just keeps the slow stats fresh.
@@ -4433,7 +4698,7 @@ class Plugin(indigo.PluginBase):
 
         if states:
             try:
-                dev.updateStatesOnServer(states)
+                self._apply_device_states(dev, states)
             except Exception:
                 pass
 
@@ -4531,7 +4796,7 @@ class Plugin(indigo.PluginBase):
             if dev_id in indigo.devices:
                 dev = indigo.devices[dev_id]
                 try:
-                    dev.updateStatesOnServer(event_states)
+                    self._apply_device_states(dev, event_states)
                 except Exception:
                     pass
                 trigger_id = NETWORK_DEVICE_EVENT_TRIGGERS.get(key)
@@ -4547,7 +4812,7 @@ class Plugin(indigo.PluginBase):
             if dev_id in indigo.devices:
                 dev = indigo.devices[dev_id]
                 try:
-                    dev.updateStatesOnServer(event_states)
+                    self._apply_device_states(dev, event_states)
                 except Exception:
                     pass
                 trigger_id = CLIENT_EVENT_TRIGGERS.get(key)
@@ -4564,7 +4829,7 @@ class Plugin(indigo.PluginBase):
                 states = list(event_states)
                 if key == "EVT_AD_Update_Available":
                     states.append({"key": "updateAvailable", "value": True})
-                cdev.updateStatesOnServer(states)
+                self._apply_device_states(cdev, states)
             except Exception:
                 pass
             trigger_id = CONTROLLER_EVENT_TRIGGERS.get(key)
@@ -4671,6 +4936,11 @@ class Plugin(indigo.PluginBase):
             active_events = controller.setdefault("active_protect_events", set())
             is_new_event  = bool(event_id) and event_id not in active_events
             is_repeat      = bool(event_id) and not is_new_event and end is None
+            # Accumulated across whichever branch below fires (exactly one
+            # does, per evt_type) and written once at the end via
+            # _apply_device_states - was up to 14 separate
+            # updateStateOnServer() calls per message before 3.12.22.
+            states = []
 
             if self.debug and isinstance(start_ms, (int, float)) and start_ms > 0:
                 if end is None and is_new_event:
@@ -4716,21 +4986,21 @@ class Plugin(indigo.PluginBase):
                     if is_new_event:
                         if event_id:
                             active_events.add(event_id)
-                        dev.updateStateOnServer("motionDetected", True)
+                        states.append({"key": "motionDetected", "value": True})
                         # uiValue matches the same Detected/Clear
                         # convention used for general-purpose Protect
                         # sensors (3.11.0) - the camera is being used as a
                         # motion sensor, same idea.
-                        dev.updateStateOnServer("onOffState", True, uiValue="Detected")
-                        dev.updateStateOnServer("lastMotion",     now_str)
+                        states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
+                        states.append({"key": "lastMotion", "value": now_str})
                         self._fire_trigger("motionDetected", dev)
                     # else: interim "still active" update - state is
                     # already correct, nothing to do
                 else:  # motion end
                     if event_id:
                         active_events.discard(event_id)
-                    dev.updateStateOnServer("motionDetected", False)
-                    dev.updateStateOnServer("onOffState", False, uiValue="Clear")
+                    states.append({"key": "motionDetected", "value": False})
+                    states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
 
             elif evt_type in ("smartDetectZone", "smartDetectLine", "smartDetectLoiterZone"):
                 detect_types = event.get("smartDetectTypes", []) or []
@@ -4744,16 +5014,16 @@ class Plugin(indigo.PluginBase):
                         else:
                             active_events.discard(event_id)
                     if "person" in detect_types:
-                        dev.updateStateOnServer("personDetected", is_active)
+                        states.append({"key": "personDetected", "value": is_active})
                         if is_active:
-                            dev.updateStateOnServer("lastPersonDetection", now_str)
+                            states.append({"key": "lastPersonDetection", "value": now_str})
                             self._fire_trigger("personDetected", dev)
                     if "vehicle" in detect_types:
-                        dev.updateStateOnServer("vehicleDetected", is_active)
+                        states.append({"key": "vehicleDetected", "value": is_active})
                         if is_active:
                             self._fire_trigger("vehicleDetected", dev)
                     if "package" in detect_types:
-                        dev.updateStateOnServer("packageDetected", is_active)
+                        states.append({"key": "packageDetected", "value": is_active})
                         if is_active:
                             self._fire_trigger("packageDetected", dev)
 
@@ -4775,9 +5045,9 @@ class Plugin(indigo.PluginBase):
                             active_events.add(event_id)
                         else:
                             active_events.discard(event_id)
-                    dev.updateStateOnServer("audioDetected", is_active)
+                    states.append({"key": "audioDetected", "value": is_active})
                     if is_active:
-                        dev.updateStateOnServer("lastAudio", now_str)
+                        states.append({"key": "lastAudio", "value": now_str})
                     # (alrm_type, state key, trigger id) - alrm_type names
                     # confirmed against the official smartDetectTypes enum
                     # for this event, not guessed.
@@ -4794,17 +5064,18 @@ class Plugin(indigo.PluginBase):
                     ]
                     for alrm_type, state_key, trigger_id in audio_type_map:
                         if alrm_type in detect_types:
-                            dev.updateStateOnServer(state_key, is_active)
+                            states.append({"key": state_key, "value": is_active})
                             if is_active:
                                 self._fire_trigger(trigger_id, dev)
 
             elif evt_type == "ring":
-                dev.updateStateOnServer("doorbellRinging",  True)
-                dev.updateStateOnServer("lastDoorbellRing", now_str)
+                states.append({"key": "doorbellRinging", "value": True})
+                states.append({"key": "lastDoorbellRing", "value": now_str})
                 self._fire_trigger("doorbellRing", dev)
                 # Auto-clear after a few seconds
                 threading.Timer(5.0, lambda d=dev: self._clear_doorbell(d)).start()
 
+            self._apply_device_states(dev, states)
             self._mirror_event_states_to_package_camera(controller_id, cam_id, dev)
 
         except Exception as e:
@@ -4829,7 +5100,7 @@ class Plugin(indigo.PluginBase):
 
     def _clear_doorbell(self, dev):
         try:
-            dev.updateStateOnServer("doorbellRinging", False)
+            self._apply_device_states(dev, [{"key": "doorbellRinging", "value": False}])
         except Exception:
             pass
 
@@ -4897,24 +5168,29 @@ class Plugin(indigo.PluginBase):
                     f"{lag:.2f}s to detect new event start"
                 )
 
+            states = []
             if end is None:
                 if is_new_event:
                     if event_id:
                         active_events.add(event_id)
-                    dev.updateStateOnServer("motionDetected", True)
+                    states.append({"key": "motionDetected", "value": True})
                     # Same Detected/Clear convention as the official-WS
                     # handler and the general-purpose Protect sensors
                     # (3.11.0) - consistent regardless of which path is
                     # currently driving this camera's motion state.
-                    dev.updateStateOnServer("onOffState", True, uiValue="Detected")
-                    dev.updateStateOnServer("lastMotion",     now_str)
+                    states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
+                    states.append({"key": "lastMotion", "value": now_str})
                     self._fire_trigger("motionDetected", dev)
                 # else: interim "still active" update - nothing to do
             else:
                 if event_id:
                     active_events.discard(event_id)
-                dev.updateStateOnServer("motionDetected", False)
-                dev.updateStateOnServer("onOffState", False, uiValue="Clear")
+                states.append({"key": "motionDetected", "value": False})
+                states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
+
+            # Written before the mirror call below, which reads
+            # dev.states afterward and needs it already up to date.
+            self._apply_device_states(dev, states)
 
             # This fast path replaces the official handler's motion
             # handling entirely while connected (see the official
@@ -5145,7 +5421,7 @@ class Plugin(indigo.PluginBase):
             # NOTE: motion / smart detect / doorbell are driven by the WS event
             # stream (real-time). We don't poll those into state on stats refresh.
 
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
 
             # Connection / dark triggers
             if bool(is_connected) != bool(prev_connected):
@@ -5275,7 +5551,7 @@ class Plugin(indigo.PluginBase):
             states.append({"key": "sensorType", "value": sensor_type})
             states.append({"key": "firmwareVersion", "value": sensor.get("firmwareVersion", "Unknown")})
 
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
 
             # Triggers
             if motion_active and not prev_motion:
@@ -5476,7 +5752,7 @@ class Plugin(indigo.PluginBase):
                         pass
 
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -5544,6 +5820,19 @@ class Plugin(indigo.PluginBase):
             {"key": "poeMode",      "value": poe_mode},
             {"key": "poePower",     "value": float(poe_power) if poe_power else 0.0},
             {"key": "speed",        "value": speed},
+            # The following were declared states that were never actually
+            # written (3.12.17) - all confirmed real fields against a
+            # live switch's port_table. poe_voltage/poe_current arrive as
+            # strings from the API, not numbers - cast explicitly.
+            {"key": "portNumber",  "value": port_num},
+            {"key": "portIdx",     "value": port_num},
+            {"key": "enabled",     "value": bool(port.get("enable", True))},
+            {"key": "fullDuplex",  "value": bool(port.get("full_duplex", False))},
+            {"key": "poeCapable",  "value": bool(port.get("port_poe", False))},
+            {"key": "poeVoltage",  "value": float(port.get("poe_voltage") or 0)},
+            {"key": "poeCurrent",  "value": float(port.get("poe_current") or 0)},
+            {"key": "rxPackets",   "value": int(port.get("rx_packets") or 0)},
+            {"key": "txPackets",   "value": int(port.get("tx_packets") or 0)},
             # uiValue matches whichever concept this port's control mode
             # actually uses for on/off, rather than a generic on/off that
             # doesn't say if it means "PoE is powered" or "link is up".
@@ -5551,8 +5840,28 @@ class Plugin(indigo.PluginBase):
              "uiValue": (("PoE On" if poe_enabled else "PoE Off") if control_mode == "poe"
                          else ("Link Up" if is_up else "Link Down"))},
         ]
+
+        # hasClient/clientMac/clientName (3.12.17) - port_table's own
+        # last_connection object confirmed real: {connected, mac,
+        # connected_at, ip}. clientName needs a lookup against the
+        # client list, since the port object itself has no name field.
+        last_conn = port.get("last_connection") or {}
+        has_client = bool(last_conn.get("connected", False))
+        client_mac = last_conn.get("mac", "") if has_client else ""
+        states.append({"key": "hasClient", "value": has_client})
+        states.append({"key": "clientMac", "value": client_mac})
+        client_name = ""
+        if client_mac:
+            try:
+                client = controller.get("network_api").get_client(client_mac) if controller.get("network_api") else None
+                if client:
+                    client_name = client.get("name") or client.get("hostname", "")
+            except Exception:
+                pass
+        states.append({"key": "clientName", "value": client_name})
+
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -5584,15 +5893,18 @@ class Plugin(indigo.PluginBase):
 
             if not client:
                 # Client not currently visible - mark offline but don't error
-                dev.updateStateOnServer("status", "offline")
-                dev.updateStateOnServer("isConnected", False)
-                dev.updateStateOnServer("onOffState", False)
+                self._apply_device_states(dev, [
+                    {"key": "status", "value": "offline"},
+                    {"key": "isConnected", "value": False},
+                    {"key": "onOffState", "value": False},
+                ])
                 if prev_connected:
                     self._fire_trigger("clientDisconnected", dev)
                 return
 
             is_connected = bool(client.get("is_online", True))  # /stat/sta returns active clients only
             is_blocked   = bool(client.get("blocked", False))
+            is_wired     = bool(client.get("is_wired", False))
 
             states = [
                 {"key": "status",       "value": "online" if is_connected else "offline"},
@@ -5604,15 +5916,45 @@ class Plugin(indigo.PluginBase):
                 {"key": "manufacturer", "value": client.get("oui", "")},
                 {"key": "rxBytes",      "value": int(client.get("rx_bytes", 0))},
                 {"key": "txBytes",      "value": int(client.get("tx_bytes", 0))},
-                # onOffState combines two different reasons a client could
-                # be "off" (blocked vs. simply not on the network) into one
-                # boolean - the uiValue at least names which one it is
-                # instead of a generic on/off that can't tell them apart.
-                {"key": "onOffState",   "value": is_connected and not is_blocked,
-                 "uiValue": ("Blocked" if is_blocked
-                             else "Connected" if is_connected
-                             else "Offline")},
+                # connectionType/switchMac/switchPort/switchName (3.12.16)
+                # - declared states that were never actually written
+                # before. is_wired/sw_mac/sw_port confirmed real against
+                # a live controller.
+                {"key": "connectionType", "value": "wired" if is_wired else "wireless"},
+                # The following were ALSO declared states that were never
+                # actually written (3.12.17) - all confirmed real fields,
+                # checked against both a live wired and wireless client.
+                # oui duplicates manufacturer (same source field, kept for
+                # anyone already using the older state name).
+                {"key": "oui",          "value": client.get("oui", "")},
+                {"key": "clientName",   "value": client.get("name") or client.get("hostname", "")},
+                {"key": "rxPackets",    "value": int(client.get("rx_packets") or 0)},
+                {"key": "txPackets",    "value": int(client.get("tx_packets") or 0)},
             ]
+
+            # connectedSince/lastSeenAge - "uptime" (seconds in the
+            # current session) and "last_seen" (unix timestamp) both
+            # confirmed real. connectedSince is a point in time (when
+            # this session started); lastSeenAge is a duration (how long
+            # ago), same d/h/m format _apply_netdev_state already uses
+            # for device uptime, for consistency.
+            uptime_sec = client.get("uptime")
+            if isinstance(uptime_sec, (int, float)) and uptime_sec >= 0:
+                since = datetime.now() - timedelta(seconds=uptime_sec)
+                states.append({"key": "connectedSince", "value": since.strftime("%Y-%m-%d %H:%M:%S")})
+            last_seen = client.get("last_seen")
+            if isinstance(last_seen, (int, float)) and last_seen > 0:
+                age_sec = max(0, int(datetime.now().timestamp() - last_seen))
+                d_, h_, m_ = age_sec // 86400, (age_sec % 86400) // 3600, (age_sec % 3600) // 60
+                states.append({"key": "lastSeenAge", "value": f"{d_}d {h_}h {m_}m ago" if d_ else
+                               (f"{h_}h {m_}m ago" if h_ else f"{m_}m ago")})
+
+            # isHome: no real field found for this on the client object
+            # after checking directly against a live controller (wired
+            # and wireless both checked) - not populated rather than
+            # guessed. UniFi's "is_guest" is a different concept (guest
+            # WLAN membership, not a home/away distinction) and isn't a
+            # reliable stand-in.
 
             ssid = client.get("essid")
             if ssid:
@@ -5621,8 +5963,117 @@ class Plugin(indigo.PluginBase):
             if ap_mac:
                 states.append({"key": "apMac", "value": ap_mac})
 
+            # Wireless-only fields - confirmed real against a live
+            # wireless client. rxRate/txRate intentionally left at
+            # whatever they last were (not zeroed) for a wired client,
+            # since there's no equivalent "current rate" concept for
+            # wired - only the link's fixed speed, which isn't the same
+            # thing and would be misleading labelled as a rate.
+            if not is_wired:
+                if client.get("channel") is not None:
+                    states.append({"key": "channel", "value": int(client.get("channel") or 0)})
+                if client.get("signal") is not None:
+                    states.append({"key": "signalStrength", "value": int(client.get("signal") or 0)})
+                radio = client.get("radio_name") or client.get("radio", "")
+                if radio:
+                    states.append({"key": "radio", "value": radio})
+                if client.get("rx_rate") is not None:
+                    states.append({"key": "rxRate", "value": int(client.get("rx_rate") or 0)})
+                if client.get("tx_rate") is not None:
+                    states.append({"key": "txRate", "value": int(client.get("tx_rate") or 0)})
+
+            # experience: confirmed to not always be present (only some
+            # clients report it) - written only when it actually is.
+            if client.get("experience") is not None:
+                states.append({"key": "experience", "value": client.get("experience")})
+
+            # Wired-only: current switch/port, and (for poe/reboot control
+            # mode) that port's real current PoE status - fetched fresh
+            # each refresh since a client can move between ports/switches
+            # over time, so this is never cached/assumed.
+            api = controller["network_api"]
+            sw_mac   = client.get("sw_mac", "") if is_wired else ""
+            sw_port  = client.get("sw_port", 0) if is_wired else 0
+            poe_enabled = None
+            if sw_mac and sw_port:
+                states.append({"key": "switchMac", "value": sw_mac})
+                states.append({"key": "switchPort", "value": str(sw_port)})
+                # portNumber (3.12.17) duplicates switchPort as a Number
+                # rather than String, for anyone already using that
+                # older state name/type.
+                states.append({"key": "portNumber", "value": sw_port})
+                switch = api.get_device(sw_mac)
+                if switch:
+                    states.append({"key": "switchName", "value": switch.get("name", "")})
+                    port = next((p for p in (switch.get("port_table") or [])
+                                 if p.get("port_idx") == sw_port), None)
+                    if port:
+                        poe_enabled = bool(port.get("poe_enable", False))
+                        # poeAvailable/poeEnabled/poePower (3.12.17) -
+                        # same port_table data already fetched above for
+                        # onOffState, just also written to their own
+                        # dedicated declared states.
+                        states.append({"key": "poeAvailable", "value": bool(port.get("port_poe", False))})
+                        states.append({"key": "poeEnabled", "value": poe_enabled})
+                        states.append({"key": "poePower", "value": float(port.get("poe_power") or 0)})
+            else:
+                states.append({"key": "switchMac", "value": ""})
+                states.append({"key": "switchPort", "value": ""})
+                states.append({"key": "switchName", "value": ""})
+                states.append({"key": "portNumber", "value": 0})
+                states.append({"key": "poeAvailable", "value": False})
+
+            # apName - AP's own device name, looked up by ap_mac since
+            # the client object itself has no name field for it (same
+            # pattern as the switch name lookup above).
+            if ap_mac:
+                ap_device = api.get_device(ap_mac)
+                if ap_device:
+                    states.append({"key": "apName", "value": ap_device.get("name", "")})
+
+            # display (3.12.17) - mirrors whichever state the "State
+            # Column Display" config option picked, from what's already
+            # been computed above. Useful on Control Pages and in
+            # triggers - NOT the device list's own State column, though:
+            # that's always onOffState's uiValue for a relay-type device
+            # like this one, with no per-device override mechanism
+            # Indigo exposes, confirmed against established behaviour
+            # elsewhere in this plugin. See the config dialog's own help
+            # text for this same caveat.
+            display_choice = dev.pluginProps.get("displayState", "status")
+            display_value = next((s["value"] for s in states if s["key"] == display_choice), None)
+            if display_value is not None:
+                states.append({"key": "display", "value": str(display_value)})
+
+            # onOffState's MEANING depends on controlMode (3.12.16) - same
+            # branching convention unifiPort already uses for the same
+            # reason: "block" mode keeps the original network-access
+            # semantic (blocked vs connected), but "poe"/"reboot" modes
+            # mean something else entirely (is the port currently
+            # powered), so they need their own real data, not block
+            # status repurposed to mean something it doesn't.
+            control_mode = dev.pluginProps.get("controlMode", "poe")
+            if control_mode == "block":
+                # onOffState combines two different reasons a client could
+                # be "off" (blocked vs. simply not on the network) into one
+                # boolean - the uiValue at least names which one it is
+                # instead of a generic on/off that can't tell them apart.
+                states.append({"key": "onOffState", "value": is_connected and not is_blocked,
+                               "uiValue": ("Blocked" if is_blocked
+                                           else "Connected" if is_connected
+                                           else "Offline")})
+            elif poe_enabled is not None:
+                states.append({"key": "onOffState", "value": poe_enabled,
+                               "uiValue": "PoE On" if poe_enabled else "PoE Off"})
+            else:
+                # poe/reboot mode but no current wired port to report on
+                # (on WiFi, or not currently connected) - onOffState has
+                # nothing real to show; False avoids implying power is on
+                # for a port that doesn't exist right now.
+                states.append({"key": "onOffState", "value": False, "uiValue": "Not Wired"})
+
             try:
-                dev.updateStatesOnServer(states)
+                self._apply_device_states(dev, states)
             except Exception as e:
                 if self.debug:
                     self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -5655,7 +6106,7 @@ class Plugin(indigo.PluginBase):
             prev_locked = bool(dev.states.get("isLocked", True))
 
             if not door:
-                dev.updateStateOnServer("status", "Not found")
+                self._apply_device_states(dev, [{"key": "status", "value": "Not found"}])
                 return
 
             is_locked = not bool(door.get("door_lock_relay_status") == "unlock")
@@ -5686,7 +6137,7 @@ class Plugin(indigo.PluginBase):
                 states.append({"key": "doorState", "value": position})
 
             try:
-                dev.updateStatesOnServer(states)
+                self._apply_device_states(dev, states)
             except Exception as e:
                 if self.debug:
                     self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
@@ -5867,6 +6318,23 @@ class Plugin(indigo.PluginBase):
                 # SSH fan control deployment status (best effort — don't fail
                 # the poll if SSH is offline or slow). Only checks every 10
                 # poll cycles to keep network traffic down.
+                #
+                # Auto-redeploy (3.12.21) is folded into this same check,
+                # reusing its is_deployed() result rather than a separate
+                # SSH round-trip on its own schedule - previously a
+                # separate, once-a-day check (_check_fan_control_deployment,
+                # removed) gated on the fanControlDeployed STATE to decide
+                # "was this deployed before, safe to auto-fix" - but this
+                # check is exactly what sets that state to False the moment
+                # a redeploy becomes needed, so the daily check would see
+                # "not deployed" and (wrongly) treat it as first-time setup
+                # never configured, never actually redeploying. Confirmed in
+                # practice: a UniFi OS update wiped the script, the service
+                # crash-looped for tens of thousands of restart attempts,
+                # and nothing fixed it until the user manually redeployed.
+                # Gated on the fanControlEverDeployed PROP instead (set once,
+                # in deployFanControl, never touched by this check) so
+                # "currently broken" and "never set up" can't be confused.
                 ssh = controller.get("drive_ssh")
                 if ssh is not None and ("fanControlDeployed" in declared or
                                         "fanControlActiveMode" in declared):
@@ -5878,16 +6346,33 @@ class Plugin(indigo.PluginBase):
                             if deployed:
                                 active_mode = ssh.get_active_mode()
                                 ctrl_states.append({"key": "fanControlActiveMode", "value": active_mode})
+                                # Migration (3.12.21): an existing install
+                                # from before fanControlEverDeployed existed
+                                # won't have the prop set yet, even though
+                                # it's genuinely working right now - set it
+                                # here rather than requiring everyone to
+                                # manually re-click Deploy just to activate
+                                # the (now-fixed) auto-redeploy logic.
+                                if not controller_dev.pluginProps.get("fanControlEverDeployed", False):
+                                    try:
+                                        new_props = controller_dev.pluginProps.copy()
+                                        new_props["fanControlEverDeployed"] = True
+                                        controller_dev.replacePluginPropsOnServer(new_props)
+                                    except Exception:
+                                        pass
                             else:
                                 ctrl_states.append({"key": "fanControlActiveMode", "value": ""})
                             controller["last_ssh_check_at"] = time.time()
+
+                            if not deployed:
+                                self._maybe_auto_redeploy_fan_control(controller_id, ssh)
                         except UnifiSSHError as e:
                             if self.debug:
                                 self.logger.debug(f"SSH deployment check failed: {e}")
 
                 if ctrl_states:
                     try:
-                        controller_dev.updateStatesOnServer(ctrl_states)
+                        self._apply_device_states(controller_dev, ctrl_states)
                     except Exception as e:
                         if self.debug:
                             self.logger.debug(f"Controller updateStatesOnServer failed: {e}")
@@ -6023,7 +6508,7 @@ class Plugin(indigo.PluginBase):
                        "value": bool(pool.get("maintenance") or pool.get("inMaintenance"))})
 
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"Pool update for {dev.name} failed: {e}")
@@ -6101,66 +6586,51 @@ class Plugin(indigo.PluginBase):
             states.append({"key": "capacityGB", "value": cap_gb})
 
         try:
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"Disk update for {dev.name} failed: {e}")
 
-    def _check_fan_control_deployment(self, controller_id):
-        """Once a day, verify the SSH-deployed fan control is still installed
-        on the UNAS. If it's gone (most likely because a UniFi OS update wiped
-        the filesystem), redeploy silently.
+    def _maybe_auto_redeploy_fan_control(self, controller_id, ssh):
+        """Called from the 5-minute deployment-status check (above) the
+        moment it finds fan control not deployed - redeploys it, reusing
+        that check's own is_deployed() result rather than a second SSH
+        round-trip on a separate schedule.
 
-        Skipped entirely when:
-          - SSH isn't enabled / no SSH helper
-          - The user has unticked 'Auto-redeploy after firmware updates'
-          - We've never deployed it (first-time install — wait for the user
-            to click the manual button)
-          - We checked less than 24 hours ago
-        """
+        Gated on fanControlEverDeployed (a PROP, set once in
+        deployFanControl, never touched by any periodic check) rather
+        than the fanControlDeployed STATE - that state is exactly what
+        the caller just set to False, so gating on it would mean "this
+        is currently broken" and "this was never set up" look identical,
+        and this function would decline to help in both cases. That was
+        the previous (3.12.20 and earlier) design, as a once-a-day check;
+        confirmed in practice it meant a UniFi OS update wiping the
+        script left the service crash-looping (tens of thousands of
+        restart attempts observed) until the user manually redeployed -
+        the daily check ran every day, saw "not deployed", and skipped
+        itself every single time.
+
+        Has its own cooldown (separate from the 5-minute caller) so a
+        structurally broken redeploy (bad credentials, bundled assets
+        missing, disk full, etc.) doesn't retry every 5 minutes
+        indefinitely."""
         controller = self.controllers.get(controller_id)
         if not controller:
             return
-        ssh = controller.get("drive_ssh")
-        if ssh is None:
-            return
-
         cdev = controller.get("device")
         if cdev is None:
             return
 
-        # Respect user's opt-out
         if not bool(cdev.pluginProps.get("autoRedeployFanControl", True)):
             return
+        if not bool(cdev.pluginProps.get("fanControlEverDeployed", False)):
+            return  # never successfully deployed before - wait for the user
 
-        # Only check once per 24h
-        last = controller.get("last_fan_redeploy_check_at", 0)
-        now  = time.time()
-        if now - last < 86400:
+        last_attempt = controller.get("last_fan_redeploy_attempt_at", 0)
+        if time.time() - last_attempt < 900:  # at most every 15 min
             return
-        controller["last_fan_redeploy_check_at"] = now
+        controller["last_fan_redeploy_attempt_at"] = time.time()
 
-        # Only consider redeploying if we previously deployed (fanControlDeployed
-        # state is true). First-time setup must be done manually.
-        try:
-            previously_deployed = bool(cdev.states.get("fanControlDeployed", False))
-        except Exception:
-            previously_deployed = False
-        if not previously_deployed:
-            return
-
-        # Check if still installed
-        try:
-            if ssh.is_deployed():
-                if self.debug:
-                    self.logger.debug(f"{cdev.name}: Fan control deployment intact.")
-                return
-        except UnifiSSHError as e:
-            if self.debug:
-                self.logger.debug(f"{cdev.name}: Fan control deployment check failed: {e}")
-            return
-
-        # Marker missing — redeploy silently.
         if not self.fan_script_content or not self.fan_service_content:
             self.logger.error(
                 f"{cdev.name}: Fan control needs redeploy but bundled assets "
@@ -6286,7 +6756,7 @@ class Plugin(indigo.PluginBase):
             if display_mode is None:
                 # API fallback. Map 'profile' to one of our canonical names.
                 if not fan:
-                    dev.updateStateOnServer("status", "Not available")
+                    self._apply_device_states(dev, [{"key": "status", "value": "Not available"}])
                     return
                 raw_profile = (_drive_first_text(fan, ("profile", "currentProfile", "mode",
                                                         "fanMode", "fan_mode")) or "").lower()
@@ -6326,7 +6796,7 @@ class Plugin(indigo.PluginBase):
                 if 1 <= fan_num <= 4:
                     states.append({"key": f"fan{fan_num}RPM", "value": int(fan_value)})
 
-            dev.updateStatesOnServer(states)
+            self._apply_device_states(dev, states)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"Fan state update error: {e}")
@@ -6521,6 +6991,18 @@ class Plugin(indigo.PluginBase):
             out.append((str(d.id), d.name))
         return out
 
+    def getMatterNodeDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        out = [("", "Any Matter Node")]
+        for d in indigo.devices.iter("self.matterNode"):
+            out.append((str(d.id), d.name))
+        return out
+
+    def getThreadBorderRouterDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        out = [("", "Any Thread Border Router")]
+        for d in indigo.devices.iter("self.threadBorderRouter"):
+            out.append((str(d.id), d.name))
+        return out
+
     def getPackageCameraParentList(self, filter="", valuesDict=None, typeId="", targetId=0):
         """Dynamic menu: existing protectCamera devices to link a Package
         Camera device to. `hasPackageCamera` is confirmed real but
@@ -6578,6 +7060,44 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"getFirewallPolicyList error: {e}")
         if not out:
             out = [("", "(none found - pick the controller above first)")]
+        return out
+
+    def getMatterNodeList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Dynamic menu: Matter nodes UniFi's Thread border router has
+        commissioned on the selected controller."""
+        out = []
+        try:
+            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller = self.controllers.get(controller_id)
+            if controller and "network_api" in controller:
+                for n in controller["network_api"].get_matter_nodes():
+                    label = n.get("display_name") or n.get("name") or n.get("device_name") or "Unnamed"
+                    out.append((str(n.get("node_id", "")), label))
+        except Exception as e:
+            if self.debug:
+                self.logger.debug(f"getMatterNodeList error: {e}")
+        if not out:
+            out = [("", "(none found - pick the controller above first, or no Matter devices are commissioned yet)")]
+        return out
+
+    def getThreadBorderRouterList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Dynamic menu: Thread border routers on the selected
+        controller."""
+        out = []
+        try:
+            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller = self.controllers.get(controller_id)
+            if controller and "network_api" in controller:
+                for br in controller["network_api"].get_thread_border_routers():
+                    mac = br.get("mac", "")
+                    label = br.get("name") or br.get("host") or mac or "Unnamed"
+                    if mac:
+                        out.append((mac, label))
+        except Exception as e:
+            if self.debug:
+                self.logger.debug(f"getThreadBorderRouterList error: {e}")
+        if not out:
+            out = [("", "(none found - pick the controller above first, or no Thread border routers are present)")]
         return out
 
     def getTrafficRouteList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -6773,6 +7293,10 @@ class Plugin(indigo.PluginBase):
             key_pairs = [("armProfileId", props["armProfileId"])]
         elif "parentCameraId" in props:
             key_pairs = [("parentCameraId", props["parentCameraId"])]
+        elif "nodeId" in props:
+            key_pairs = [("nodeId", props["nodeId"])]
+        elif "routerMac" in props:
+            key_pairs = [("routerMac", props["routerMac"])]
 
         # If we have no key to match on, fall back to matching by name within
         # the same type — at worst this causes a duplicate-name collision the
@@ -7027,6 +7551,69 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"WLAN discovery: {created} new device(s) created, {len(wlans)} total")
         except Exception as e:
             self.logger.error(f"Error discovering WLANs: {e}")
+        return valuesDict
+
+    def createMatterNodeDevices(self, valuesDict, typeId, devId):
+        """Create a device for every Matter node UniFi's Thread border
+        router has commissioned. Finding zero is the expected, common
+        case for anyone without any Matter/Thread devices commissioned
+        via UniFi."""
+        try:
+            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller    = self.controllers.get(controller_id)
+            if not controller or "network_api" not in controller:
+                self.logger.error("Cannot discover Matter nodes: Network not connected")
+                return valuesDict
+            nodes = controller["network_api"].get_matter_nodes()
+            created = 0
+            for n in nodes:
+                node_id = str(n.get("node_id", ""))
+                if not node_id:
+                    continue
+                name = n.get("display_name") or n.get("name") or n.get("device_name") or node_id
+                props = {
+                    "controllerId": str(controller_id),
+                    "nodeId":       node_id,
+                }
+                full_name = self._affix_name(name, valuesDict)
+                new_dev = self._create_or_skip(full_name, "matterNode", props)
+                if new_dev:
+                    created += 1
+                    self.logger.info(f"Created Matter node device: {new_dev.name}")
+            self.logger.info(f"Matter node discovery: {created} new device(s) created, {len(nodes)} total")
+        except Exception as e:
+            self.logger.error(f"Error discovering Matter nodes: {e}")
+        return valuesDict
+
+    def createThreadBorderRouterDevices(self, valuesDict, typeId, devId):
+        """Create a device for every Thread border router found. Finding
+        zero is the expected, common case for anyone without any Thread
+        border routers (e.g. HomePods) active on their network."""
+        try:
+            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller    = self.controllers.get(controller_id)
+            if not controller or "network_api" not in controller:
+                self.logger.error("Cannot discover Thread border routers: Network not connected")
+                return valuesDict
+            routers = controller["network_api"].get_thread_border_routers()
+            created = 0
+            for br in routers:
+                mac = br.get("mac", "")
+                if not mac:
+                    continue
+                name = br.get("name") or br.get("host") or mac
+                props = {
+                    "controllerId": str(controller_id),
+                    "routerMac":    mac,
+                }
+                full_name = self._affix_name(name, valuesDict)
+                new_dev = self._create_or_skip(full_name, "threadBorderRouter", props)
+                if new_dev:
+                    created += 1
+                    self.logger.info(f"Created Thread border router device: {new_dev.name}")
+            self.logger.info(f"Thread border router discovery: {created} new device(s) created, {len(routers)} total")
+        except Exception as e:
+            self.logger.error(f"Error discovering Thread border routers: {e}")
         return valuesDict
 
     def createAlarmProfileDevices(self, valuesDict, typeId, devId):
@@ -7329,6 +7916,20 @@ class Plugin(indigo.PluginBase):
                         {"key": "fanControlDeployed",   "value": True},
                         {"key": "fanControlActiveMode", "value": active_mode},
                     ])
+                except Exception:
+                    pass
+                # Persistent prop (3.12.21) - deliberately a prop, not a
+                # state: set once here and never touched by the periodic
+                # health check, so auto-redeploy can tell "this was set up
+                # before, safe to fix automatically" apart from "never set
+                # up, wait for the user" - see _check_fan_control_deployment's
+                # docstring for why that distinction broke when it used to
+                # read the (volatile) fanControlDeployed STATE for this.
+                try:
+                    if not dev.pluginProps.get("fanControlEverDeployed", False):
+                        new_props = dev.pluginProps.copy()
+                        new_props["fanControlEverDeployed"] = True
+                        dev.replacePluginPropsOnServer(new_props)
                 except Exception:
                     pass
         except UnifiSSHError as e:
@@ -7785,7 +8386,7 @@ class Plugin(indigo.PluginBase):
                 if quality in wanted:
                     states.append({"key": state_key, "value": existing.get(quality) or ""})
             if states:
-                dev.updateStatesOnServer(states)
+                self._apply_device_states(dev, states)
             self.logger.info(f"{dev.name}: RTSP streaming active for: {', '.join(wanted)}")
 
             # Mirror to a linked Package Camera device, if one exists -
@@ -7855,7 +8456,7 @@ class Plugin(indigo.PluginBase):
                 created = api.create_rtsps_streams(cam_id, ["package"])
                 existing.update(created or {})
             url = existing.get("package") or ""
-            dev.updateStateOnServer("rtspUrlPackage", url)
+            self._apply_device_states(dev, [{"key": "rtspUrlPackage", "value": url}])
             self._mirror_states(parent_id_int, [{"key": "rtspUrlPackage", "value": url}])
             self.logger.info(f"{dev.name}: RTSP streaming enabled")
         except Exception as e:
@@ -7882,7 +8483,7 @@ class Plugin(indigo.PluginBase):
                 return
             api = controller["protect_api"]
             api.delete_rtsps_streams(cam_id, ["package"])
-            dev.updateStateOnServer("rtspUrlPackage", "")
+            self._apply_device_states(dev, [{"key": "rtspUrlPackage", "value": ""}])
             self._mirror_states(parent_id_int, [{"key": "rtspUrlPackage", "value": ""}])
             self.logger.info(f"{dev.name}: RTSP streaming disabled")
         except Exception as e:
@@ -8173,6 +8774,66 @@ class Plugin(indigo.PluginBase):
             )
         except Exception as e:
             self.logger.error(f"dumpFirewallPolicyPayload error: {e}")
+            if self.debug:
+                self.logger.error(traceback.format_exc())
+        return valuesDict
+
+    def dumpMatterNodePayload(self, valuesDict, typeId, devId):
+        """Diagnostic button: fetch this node's current raw payload and
+        log it in full - `setup_code` (the pairing code) is always
+        redacted, even here, same discipline as a WLAN password dump
+        elsewhere in this file. A log file isn't where a pairing code
+        belongs, regardless of debug mode."""
+        try:
+            name = indigo.devices[devId].name if devId in indigo.devices else "this Matter node"
+            controller_id = int(valuesDict.get("controllerId", 0))
+            controller    = self.controllers.get(controller_id)
+            if not controller or "network_api" not in controller:
+                self.logger.error(f"{name}: Cannot dump payload — Network not connected")
+                return valuesDict
+            node_id = valuesDict.get("nodeId", "")
+            self.logger.info(f"{name}: Fetching current Matter node payload…")
+            nodes = controller["network_api"].get_matter_nodes()
+            node = next((n for n in nodes if str(n.get("node_id", "")) == str(node_id)), None)
+            if not node:
+                self.logger.error(f"{name}: Node not found on controller (nodeId={node_id})")
+                return valuesDict
+            redacted = dict(node)
+            if "setup_code" in redacted:
+                redacted["setup_code"] = "(redacted)"
+            dump = json.dumps(redacted, default=str, indent=2)
+            self.logger.info(
+                f"[{name}] Raw Matter node payload ({len(redacted)} top-level keys, pairing code redacted):\n{dump}"
+            )
+        except Exception as e:
+            self.logger.error(f"dumpMatterNodePayload error: {e}")
+            if self.debug:
+                self.logger.error(traceback.format_exc())
+        return valuesDict
+
+    def dumpThreadBorderRouterPayload(self, valuesDict, typeId, devId):
+        """Diagnostic button: fetch this border router's current raw
+        payload and log it in full."""
+        try:
+            name = indigo.devices[devId].name if devId in indigo.devices else "this border router"
+            controller_id = int(valuesDict.get("controllerId", 0))
+            controller    = self.controllers.get(controller_id)
+            if not controller or "network_api" not in controller:
+                self.logger.error(f"{name}: Cannot dump payload — Network not connected")
+                return valuesDict
+            router_mac = valuesDict.get("routerMac", "")
+            self.logger.info(f"{name}: Fetching current Thread border router payload…")
+            routers = controller["network_api"].get_thread_border_routers()
+            router = next((r for r in routers if r.get("mac", "") == router_mac), None)
+            if not router:
+                self.logger.error(f"{name}: Border router not found on controller (mac={router_mac})")
+                return valuesDict
+            dump = json.dumps(router, default=str, indent=2)
+            self.logger.info(
+                f"[{name}] Raw Thread border router payload ({len(router)} top-level keys):\n{dump}"
+            )
+        except Exception as e:
+            self.logger.error(f"dumpThreadBorderRouterPayload error: {e}")
             if self.debug:
                 self.logger.error(traceback.format_exc())
         return valuesDict
@@ -8509,7 +9170,7 @@ class Plugin(indigo.PluginBase):
             controller["drive_api"].reboot()
             self.logger.info(f"{dev.name}: Reboot command sent")
             try:
-                dev.updateStateOnServer("status", "Rebooting…")
+                self._apply_device_states(dev, [{"key": "status", "value": "Rebooting…"}])
             except Exception:
                 pass
         except UnifiAuthError as e:
@@ -8527,7 +9188,7 @@ class Plugin(indigo.PluginBase):
             controller["drive_api"].shutdown()
             self.logger.info(f"{dev.name}: Shutdown command sent")
             try:
-                dev.updateStateOnServer("status", "Shutting down…")
+                self._apply_device_states(dev, [{"key": "status", "value": "Shutting down…"}])
             except Exception:
                 pass
         except UnifiAuthError as e:
@@ -8564,7 +9225,7 @@ class Plugin(indigo.PluginBase):
                     cdev = controller.get("device")
                     if cdev is not None:
                         try:
-                            cdev.updateStateOnServer("fanControlActiveMode", ssh_mode)
+                            self._apply_device_states(cdev, [{"key": "fanControlActiveMode", "value": ssh_mode}])
                         except Exception:
                             pass
                     return ("ssh", True, None)
@@ -8735,11 +9396,54 @@ class Plugin(indigo.PluginBase):
                 if not api:
                     return
                 mac = dev.pluginProps.get("clientMac", "")
-                if target:
-                    api.unblock_client(mac)
-                else:
-                    api.block_client(mac)
-                self.logger.info(f"{dev.name}: {'Unblocked' if target else 'Blocked'}")
+                control_mode = dev.pluginProps.get("controlMode", "poe")
+
+                if control_mode == "block":
+                    # Explicit choice to use On/Off for network-level
+                    # block/unblock instead of PoE control - works
+                    # regardless of wired/wireless, same as always.
+                    if target:
+                        api.unblock_client(mac)
+                    else:
+                        api.block_client(mac)
+                    self.logger.info(f"{dev.name}: {'Unblocked' if target else 'Blocked'}")
+                    self._update_client_states(cid, mac.lower())
+                    return
+
+                # poe/reboot modes: find whichever port this client is
+                # ACTUALLY on right now - fetched fresh, not from cached
+                # state, since a client can move between ports/switches
+                # over time and acting on a stale port would control the
+                # wrong thing entirely.
+                client = api.get_client(mac)
+                if not client or not client.get("is_wired"):
+                    self.logger.error(
+                        f"{dev.name}: This client is on WiFi (or not currently connected) - "
+                        f"there's no port to control PoE on. Use the \"Block Client\"/"
+                        f"\"Unblock Client\" action instead, or set this device's Control Mode "
+                        f"to \"Block/Unblock (network access)\" if that's what you actually want "
+                        f"from On/Off for this one.")
+                    return
+                sw_mac  = client.get("sw_mac", "")
+                sw_port = client.get("sw_port", 0)
+                if not sw_mac or not sw_port:
+                    self.logger.error(f"{dev.name}: Couldn't determine which switch/port this client is on right now")
+                    return
+                switch = api.get_device(sw_mac)
+                if not switch:
+                    self.logger.error(f"{dev.name}: Switch for this client's current port wasn't found")
+                    return
+                switch_label = f"{switch.get('name', 'switch')} port {sw_port}"
+
+                if control_mode == "poe":
+                    api.set_port_poe_mode(switch["_id"], sw_port, "auto" if target else "off")
+                    self.logger.info(f"{dev.name}: PoE {'on' if target else 'off'} (via {switch_label})")
+                elif control_mode == "reboot":
+                    if target:
+                        api.cycle_port_poe(sw_mac, sw_port)
+                        self.logger.info(f"{dev.name}: Power-cycled (via {switch_label})")
+                    # off has no meaning for reboot mode; ignore - same
+                    # convention unifiPort's own powercycle mode uses.
                 self._update_client_states(cid, mac.lower())
 
             elif type_id == "networkDevice":
@@ -9374,6 +10078,24 @@ class Plugin(indigo.PluginBase):
             self.createAlarmProfileDevices(action.props, "alarmProfile", cid)
         except Exception as e:
             self.logger.error(f"menuDiscoverAlarmProfiles error: {e}")
+            if self.debug:
+                self.logger.error(traceback.format_exc())
+
+    def menuDiscoverMatterNodes(self, action):
+        try:
+            cid = int(action.props.get("controllerId", 0))
+            self.createMatterNodeDevices(action.props, "matterNode", cid)
+        except Exception as e:
+            self.logger.error(f"menuDiscoverMatterNodes error: {e}")
+            if self.debug:
+                self.logger.error(traceback.format_exc())
+
+    def menuDiscoverThreadBorderRouters(self, action):
+        try:
+            cid = int(action.props.get("controllerId", 0))
+            self.createThreadBorderRouterDevices(action.props, "threadBorderRouter", cid)
+        except Exception as e:
+            self.logger.error(f"menuDiscoverThreadBorderRouters error: {e}")
             if self.debug:
                 self.logger.error(traceback.format_exc())
 

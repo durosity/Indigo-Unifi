@@ -4,6 +4,272 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.22] - Plugin-wide state-write reduction
+
+User measured this directly via SQL Logger history: every state was being
+written with its own separate `updateStateOnServer()` call, so one
+refresh or event became several separate Indigo writes in the same
+second - contributing to the Indigo client locking up. Fixed throughout
+the entire plugin, not patched in one or two places:
+
+- **New shared helper, `_apply_device_states(dev, states)`** - diffs
+  every entry against `dev.states` first and sends only genuine changes,
+  in a single `updateStatesOnServer()` call. This is now the one place
+  every state write in this file goes through.
+- **Every individual `updateStateOnServer()` call in the file has been
+  converted** - both the handful of genuinely sequential cases (a camera
+  event handler writing up to 14 separate states for one message) and
+  the much larger number of single-state writes scattered through
+  error-handling branches (now also benefiting from the diff, so a
+  persistent error state doesn't get rewritten identically every poll).
+- **The two WS event handlers most likely to fire repeatedly got the
+  closest attention**: the camera events handler (`_on_protect_events_ws`,
+  confirmed 14 individual calls down to 1 batched+diffed call) and the
+  private-WS fast motion path (5 down to 1, with the write ordered
+  correctly before the existing Package Camera state mirror, which reads
+  `dev.states` immediately afterward and needs it already current).
+  `_check_event_feed_health` (runs every 5-second poll tick) and
+  `_update_client_states` also cleaned up.
+- **New `_apply_countdown_state(dev, key, seconds_remaining, force=False)`
+  helper**, for any future "time remaining" style state: converts to
+  whole minutes for the actual Indigo write (never seconds) and throttles
+  that write to at most once per 30 seconds, while whatever internal
+  logic is doing the real timing keeps using the exact value it already
+  had - a `force=True` override exists for a genuine transition (started,
+  or just hit zero) that shouldn't wait for the throttle. Searched this
+  codebase thoroughly, by state name and by "seconds" in every Devices.xml
+  label, and found no existing state actually matching this pattern -
+  built as ready infrastructure for if one's added later, not a fix for
+  something currently misbehaving.
+- Confirmed nothing about responsiveness changed: every genuine state
+  transition (on/off, open/closed, a new detection, a new value) still
+  writes immediately, in the same single call as before - only the
+  volume of redundant, unchanged, or unnecessarily-separate writes was
+  reduced.
+
+## [3.12.21] - Fixed auto-redeploy never actually firing after a UniFi OS update
+
+User hit this directly: a UniFi OS update wiped the fan control script,
+and the systemd service crash-looped (tens of thousands of restart
+attempts logged) until they manually clicked Deploy themselves - the
+"auto-redeploy" feature from 3.1.x didn't do what its name promised.
+
+Root cause, confirmed by reading the actual logic rather than guessing:
+the once-a-day auto-redeploy check gated on the `fanControlDeployed`
+*state* to decide "was this deployed before, safe to fix automatically
+without asking." But that state is exactly what a separate, more
+frequent check sets to `False` the moment a redeploy becomes needed - so
+by the time the daily check ran, it saw "not deployed," read that as
+"this was never set up, wait for the user," and skipped itself. Every
+single day. Indefinitely.
+
+- **Fixed the gate**: now uses a new, persistent `fanControlEverDeployed`
+  *prop* - set once when Deploy is first clicked, never touched by any
+  periodic check - so "currently broken" and "never set up" can no
+  longer be confused.
+- **Existing installs migrate automatically**: if your fan control is
+  already working, the prop gets set the next time the plugin confirms
+  that (no need to manually re-click Deploy just to activate the fix).
+- **Much faster recovery**: the fixed auto-redeploy logic is now folded
+  into the existing 5-minute deployment-status check instead of running
+  on its own separate once-a-day schedule - recovery now happens in
+  minutes, not up to a day (and, as observed, not indefinitely). Retries
+  are still capped (at most every 15 minutes) so a structurally broken
+  redeploy - bad SSH credentials, bundled assets missing, disk full -
+  doesn't hammer the UNAS forever.
+
+## [3.12.20] - Thread Border Router - UniFi Network 11+
+
+The infrastructure layer underneath 3.12.19's Matter Node: that device
+reports a Matter device's own commissioning status, this reports whether
+the border router carrying its Thread mesh (e.g. a HomePod) is actually
+reachable. A border router going offline explains a Matter device
+misbehaving for a reason that has nothing to do with the device itself -
+a separate, complementary signal, not an overlapping one.
+
+Confirmed real endpoint (`v2/api/site/{site}/thread-networks`), found
+alongside Matter Node while investigating UniFi Network 11. Note the API
+actually returns a list of Thread *networks*, each containing its own
+`border_routers` array - flattened in `get_thread_border_routers()` since
+a router, not the network as a whole, is what gets tracked individually.
+
+- **New device type: Thread Border Router** (`threadBorderRouter`,
+  `type="sensor"`, deliberately read-only like Matter Node - no control
+  actions). States: router name, Thread network name, IP, model,
+  last-seen. On/Off reflects the router's own `fresh` flag (Online/
+  Offline).
+- **New trigger**: "Thread Border Router: Went Offline" - fires when a
+  previously-reachable router stops being reported as fresh.
+- Bulk discovery ("Discover Thread Border Routers") and a diagnostic
+  dump button, same conventions as every other device type.
+
+Also investigated alongside this (see ROADMAP.md): WAN SLAs (found, but
+only returns monitoring *configuration*, not live results - not built),
+and whether UniFi's newer `clients/active` endpoint should replace the
+existing client data source (a separate question, not acted on here).
+
+## [3.12.19] - Matter Node (Thread status) - UniFi Network 11+
+
+Confirmed real v2 endpoint (`/proxy/network/v2/api/site/{site}/matter/nodes`),
+found while investigating whether UniFi Network 11's PostgreSQL migration
+changed anything for this plugin (it didn't - this is unrelated, a
+separate new feature that happened to ship in the same release).
+
+Deliberately narrow in scope, on purpose: a dedicated Matter/Thread
+controller plugin already exists for Indigo and does the actual
+device-control job properly (reading/writing a device's real clusters).
+This isn't trying to compete with or duplicate that. What UniFi's own
+data gives us is different and much smaller: whether its Thread border
+router currently has a given device commissioned and healthy - network-
+side status, not device state. The one genuine use for this is
+diagnostic - a second, independent signal for telling "Thread/network
+problem" apart from "device/cluster problem" when a Matter device is
+acting up.
+
+- **New device type: Matter Node** (`matterNode`, `type="sensor"`,
+  deliberately read-only - no control actions at all). States: node
+  name, Thread status, Thread channel, Matter controller vendor (Apple/
+  Google/Amazon when UniFi reports it), the linked client's MAC
+  (confirmed to match an existing client device's MAC exactly), error
+  code, and last-commissioned time. `onOffState` is Healthy when status
+  is COMMISSIONED, the raw status otherwise.
+- **New trigger**: "Matter Node: Dropped Off Thread" - fires when a
+  previously-healthy node stops reporting COMMISSIONED.
+- Bulk discovery ("Discover Matter Nodes") and a diagnostic dump button,
+  same conventions as every other device type. The pairing code
+  (`setup_code`, confirmed present in the raw payload) is always
+  redacted, even in the diagnostic dump - a log file isn't where that
+  belongs regardless of debug mode.
+
+## [3.12.18] - Plugin icon added
+
+`Contents/Resources/icon.png` (256×256, Indigo's documented "optimal"
+size for this) - an upscale of the existing plugin icon design, not a
+redraw. Will now be included in the bundle going forward; the Resources
+folder is no longer stripped entirely from delivered builds, just
+trimmed to this one file plus anything else genuinely needed there,
+rather than removed outright.
+
+Deliberately does NOT include Ubiquiti's actual UniFi/Ubiquiti "U" logo.
+Checked their own published trademark guidelines directly before doing
+anything here: they explicitly prohibit placing the Ubiquiti/UniFi mark
+"next to products that are not made by Ubiquiti" or in any way that
+"could lead to ambiguity or misunderstanding as to Your relationship
+with Ubiquiti" - exactly this situation. Indigo's own plugin guide is
+more permissive in general ("we believe that the vast majority of
+companies won't mind... if there is an issue it's easy for us to
+remove"), but that's Indigo's risk tolerance for its own store, not
+Ubiquiti's stated position as the actual rights holder - followed the
+latter.
+
+## [3.12.17] - Fixed every remaining declared-but-unwritten state found in a full audit
+
+Ran a systematic audit for the same bug class as 3.12.11/3.12.16 (states
+declared in Devices.xml that no code actually writes) across every device
+type, rather than waiting for the next one to surface by accident. First
+pass had real false positives (loop/variable-based writes, and one
+whitespace variation, don't match a naive literal-string search) - each
+finding below was confirmed by directly reading the relevant function
+and, where real data was needed, checking it against a live controller
+(both a wired and a wireless client, and a switch port).
+
+- **`unifiPort`** - 12 states fixed: `portNumber`, `portIdx`, `enabled`,
+  `fullDuplex`, `poeCapable`, `poeVoltage`, `poeCurrent`, `hasClient`,
+  `clientMac`, `clientName`, `rxPackets`, `txPackets`. `hasClient`/
+  `clientMac` come from the port's own `last_connection` object
+  (confirmed real) rather than needing a separate cross-reference lookup
+  against the client list; `clientName` still needs one client lookup
+  for the name itself.
+- **`clientDevice`** - the remaining states fixed: `oui`, `clientName`,
+  `rxPackets`, `txPackets`, `connectedSince`, `lastSeenAge`, `channel`,
+  `signalStrength`, `radio`, `rxRate`, `txRate`, `experience`,
+  `poeAvailable`, `poeEnabled`, `poePower`, `portNumber`, `apName`.
+  `oui`/`portNumber` are intentional duplicates of `manufacturer`/
+  `switchPort` (same source data, kept for anyone already using the
+  older state name). `rxRate`/`txRate`/`channel`/`signalStrength`/
+  `radio` are wireless-only - there's no equivalent "current rate"
+  concept for a wired link, only its fixed speed, which isn't the same
+  thing. `experience` is written only when UniFi actually reports it -
+  confirmed not every client has this.
+  - **Not fixed - no real data found**: `isHome`. Checked directly
+    against both a wired and wireless client; UniFi's `is_guest` is a
+    different concept (guest WLAN membership) and isn't a reliable
+    stand-in. Left unpopulated rather than guessed.
+- **`clientDevice`'s "State Column Display" setting** - now actually
+  does something: populates a `display` state with whichever value you
+  pick. Can't do what it originally seemed to promise, though - Indigo's
+  device list always shows a relay-type device's On/Off status in its
+  State column, with no per-device override mechanism, so `display` is
+  useful on Control Pages and in triggers but won't change what the
+  device list itself shows. Help text and the field's own label updated
+  to say so plainly rather than leave that implied incorrectly.
+
+Also noted for the roadmap, not built here (API groundwork exists, no
+device/state to expose it yet): UniFi Access policies
+(`get_access_policies`), and UNAS firmware/app update checking
+(`get_firmware_update_info`/`get_app_update_info`, which could become an
+`updateAvailable`-style state on the Drive controller).
+
+## [3.12.16] - Real PoE control from a client device, not just block/unblock
+
+3.12.15 removed a dead `controlMode` config field that *claimed* On/Off
+would control PoE but never actually did. Turns out that was genuinely
+wanted, just never built - this version builds it for real.
+
+- **Control Mode is back**, properly wired up this time, with three real
+  options: **PoE Control** (On/Off toggles power), **PoE Reboot** (Off
+  power-cycles), and **Block/Unblock** (the previous network-access
+  behavior, still available for anyone who wants it specifically).
+  Defaults to PoE Control.
+- **Dynamic port lookup**: PoE/Reboot modes fetch the client's current
+  switch/port fresh at the moment of the action (`is_wired`/`sw_mac`/
+  `sw_port`, all confirmed real fields) rather than requiring a separate
+  fixed Port device - if a client moves to a different switch or port,
+  this follows it automatically.
+- **WiFi clients still can't use PoE/Reboot mode** (there's no port to
+  control) - same refusal as 3.12.15, now phrased around "no port" rather
+  than "block is risky," plus pointed at Block/Unblock mode as an
+  alternative for that specific case.
+- **Fixed four declared-but-never-written states** found while building
+  this: `connectionType`, `switchMac`, `switchPort`, `switchName` were
+  always blank for every client device, wired or not - same bug class as
+  the Controller device's stats fixed in 3.12.11. Now populated from the
+  same fresh per-action lookup described above.
+- **`onOffState`'s meaning now matches whatever Control Mode is set to**:
+  PoE Control/Reboot show the port's actual current PoE status ("PoE On"/
+  "PoE Off"/"Not Wired"), Block/Unblock shows the original "Connected"/
+  "Blocked"/"Offline" - same branching convention `unifiPort` already
+  uses for its own control mode.
+
+## [3.12.15] - Client devices no longer block/unblock WiFi clients via On/Off, and a stale config field is gone
+
+User noticed that toggling a WiFi client device Off results in it showing
+"Blocked" - correct, but concerning: On/Off here has always meant Block/
+Unblock at the network level, which is a far bigger, more persistent
+action than a toggle implies, and easy to trigger by accident with no
+equivalent of a wired client's own PoE port toggle to reach for instead.
+
+- **On/Off is now refused entirely for WiFi clients** - logs a clear
+  explanation and changes nothing, rather than silently banning a device
+  from the network on a misclick. Wired clients are unaffected: On/Off
+  still blocks/unblocks them, same as before.
+- The dedicated **Block Client**/**Unblock Client** actions (deviceFilter
+  clientDevice - these already existed) are the way to do this
+  intentionally for any client, wired or wireless, and are what the new
+  error message points to.
+- **Found and removed a genuinely stale config field while investigating**:
+  `clientDevice`'s own config dialog had a "PoE Control Options" section
+  (a `controlMode` menu, "PoE Control"/"PoE Reboot") with help text
+  claiming On/Off would control PoE on a wired port. Checked every single
+  reference to `controlMode` in the codebase - all five are exclusively
+  for the separate `unifiPort` device; none were ever read for
+  `clientDevice`. This looks like a copy-paste leftover from `unifiPort`'s
+  own config that was never wired up or removed - PoE control for a
+  client's connected port was never actually implemented, only promised
+  by UI text that didn't match the code. Removed the dead field and
+  replaced the help text with an accurate description of what On/Off
+  actually does now.
+
 ## [3.12.14] - Fixed NameNotUniqueError during bulk client discovery
 
 User hit `NameNotUniqueError` running Create All Clients. Root cause:

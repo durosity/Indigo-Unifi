@@ -6,6 +6,70 @@ this plugin doesn't cover yet. Commit this file so it survives between work
 sessions - a prior version of this list (DOCS_TODO.md) was lost because it
 was never added to a release.
 
+## Matter Node / Thread status (3.12.19-3.12.20) - DONE
+
+UniFi Network 11 added Matter/Thread border router functionality.
+Investigated what this actually offers an Indigo plugin, given a
+dedicated Matter/Thread controller plugin already exists and does real
+device control properly - didn't want to build a worse, redundant
+version of that. Confirmed real endpoint (`v2/api/site/{site}/matter/nodes`)
+gives network-side commissioning status only (is UniFi's Thread border
+router happy with this device), not device state/clusters - genuinely
+different information, not overlapping. Built as a deliberately narrow,
+read-only diagnostic device (`matterNode`, 3.12.19) for that reason: a
+second data point for telling a Thread/network problem apart from a
+device/cluster problem, nothing more.
+
+Followed up (3.12.20) with `thread-networks` - the infrastructure layer
+underneath Matter Node: whether a Thread border router (e.g. a HomePod)
+is actually reachable, as opposed to whether a specific device is
+commissioned. Confirmed real, flattened the network→border_routers
+nesting since a router is what's tracked individually, built as
+`threadBorderRouter` with the same read-only/diagnostic-only discipline
+as Matter Node.
+
+Also investigated, not built:
+- **WAN SLAs** (`v2/api/site/{site}/wan-slas`) - confirmed real, but only
+  returns monitoring *configuration* (e.g. "ping 8.8.8.8 every 5s, alert
+  past 1500ms/20% loss"), not live pass/fail results. Would need a
+  separate live-status endpoint to be useful, not found. Also likely
+  overlaps with WAN health already visible via existing gateway device
+  tracking even if found.
+- **`clients/active`** (the newer v2 clients endpoint, with
+  `includeMatterThreadClients=true`/`includeTrafficUsage=true`) - a
+  possible upgrade path for the existing clientDevice data source
+  (currently the older v1 `/stat/sta`), unrelated to Matter/Thread
+  specifically. Separate decision from anything in this section - not
+  investigated further.
+- **Live Traffic Flows** (the "Flows" dashboard tab) - looks like it's
+  powered by existing aggregated-dashboard/client-history endpoints
+  rather than a distinct per-connection resource. No dedicated endpoint
+  found in the time spent looking.
+
+## Full declared-but-unwritten-state audit (3.12.17) - DONE
+
+Same bug class as 3.12.11 (Controller stats) and 3.12.16 (client switch/
+port info) - states declared in Devices.xml with no code ever writing
+them. Audited every device type this time rather than waiting for the
+next one to surface by accident. Fixed `unifiPort` (12 states) and
+`clientDevice` (17 states, one - `isHome` - left unpopulated since no
+real field exists for it, confirmed against a live controller). Also
+made `clientDevice`'s "State Column Display" setting do something
+(populates a `display` state) while being honest about its real limit -
+it can't override Indigo's device list State column for a relay-type
+device, only Control Pages/triggers.
+
+Noted but not built - API groundwork exists, no device/state to expose
+it yet:
+- **UniFi Access policies** (`get_access_policies`) - schedules/rules
+  controlling door access. Not previously on this list.
+- **UNAS firmware/app update checking**
+  (`get_firmware_update_info`/`get_app_update_info`) - could become an
+  `updateAvailable`-style state on the Drive controller, matching what
+  Network devices already report. Not previously on this list.
+- `get_networks` (VLAN read-only listing) and Protect Lights/Chimes
+  remain on this list from earlier entries below - not duplicated here.
+
 ## Package Camera support (3.12.9) - DONE
 
 User's doorbell (UVC G6 Entry) has a secondary "package" lens; asked

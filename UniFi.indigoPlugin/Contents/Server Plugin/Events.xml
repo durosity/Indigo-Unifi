@@ -166,6 +166,34 @@
 		</ConfigUI>
 	</Event>
 
+	<!-- Matter Node (3.12.19) - fires when a previously-commissioned node
+	     stops reporting COMMISSIONED status, i.e. it's dropped off
+	     UniFi's Thread network specifically - not a device-level event,
+	     see the device type's own notes for what this is and isn't. -->
+	<Event id="matterNodeDroppedOffThread">
+		<Name>Matter Node: Dropped Off Thread</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Matter Node:</Label>
+				<List class="self" filter="" method="getMatterNodeDeviceList"/>
+			</Field>
+		</ConfigUI>
+	</Event>
+
+	<!-- Thread Border Router (3.12.20) - fires when a previously-reachable
+	     border router stops being reported as fresh/reachable - explains
+	     a Matter device misbehaving for an infrastructure reason rather
+	     than a device reason. -->
+	<Event id="threadBorderRouterOffline">
+		<Name>Thread Border Router: Went Offline</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Border Router:</Label>
+				<List class="self" filter="" method="getThreadBorderRouterDeviceList"/>
+			</Field>
+		</ConfigUI>
+	</Event>
+
 	<Event id="cameraDark">
 		<Name>Camera: Became Dark</Name>
 		<ConfigUI>

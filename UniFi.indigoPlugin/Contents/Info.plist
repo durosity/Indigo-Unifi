@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>PluginVersion</key>
-	<string>3.12.14</string>
+	<string>3.12.22</string>
 	<key>ServerApiVersion</key>
 	<string>3.4</string>
 	<key>IwsApiVersion</key>
@@ -18,7 +18,7 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>https://github.com/durosity/Indigo-Unifi</string>
+			<string>https://github.com/durosity/IndigoUnifi</string>
 		</dict>
 	</array>
 </dict>

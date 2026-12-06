@@ -1,130 +1,235 @@
-# UniFi for Indigo
+# UniFi Plugin for Indigo Domotics
 
-An [Indigo](https://www.indigodomo.com) plugin bridging **UniFi Network**, **UniFi Protect**, **UniFi Access**, and **UniFi Drive (UNAS)** into your home automation system — devices, clients, cameras, sensors, door locks, firewall rules, and more, all as native Indigo devices, actions, and triggers.
+A comprehensive Indigo plugin for the UniFi ecosystem: **Network**, **Protect**,
+**Access**, and **Drive (UNAS)**, with real-time updates via WebSocket and
+HomeKit-friendly device types throughout.
 
 Released under the MIT License by Durosity.
 
-**Before using this plugin, back up your UniFi configuration.** This plugin writes to your live UniFi configuration: it can enable/disable firewall policies and WLANs, change port forwards, lock/unlock doors, reboot devices, change camera and sensor settings, and (experimentally) arm/disarm Protect's Alarm Manager.  I've tested it quite extensively at my end, but it's plausible different configurations and setups may not work the same so please be careful.
+---
 
-Each UniFi OS console has its own backup/restore option (Settings → System → Backups on a Network console; the UNAS has its own separate backup under its own Settings). Do this now, not after something goes wrong. Real care is taken to confirm behavior against real data before shipping anything (see `ROADMAP.md` for the detailed, ongoing record of what's confirmed vs. still unverified), but this is community software with no warranty — you are responsible for your own backups, and for reviewing what an action does before wiring it into an automation that runs unattended.
+## What's new in 3.2.0
 
-A few specific things worth knowing going in:
+This release migrates to Ubiquiti's **official Integration APIs** wherever
+possible, and re-architects the plugin around real-time WebSocket events
+instead of aggressive polling.
 
-- **The Alarm Manager feature (arm/disarm) is explicitly experimental.** It's built from community reverse-engineering of an undocumented endpoint, not Ubiquiti's official API, and has never been tested against real Alarm Manager hardware. It also requires a dedicated **Super Admin account with MFA disabled** — a real security trade-off, not a minor detail. If you use this feature, treat it as unverified until proven otherwise on your own setup, and please report back (see Diagnostics below) if anything looks wrong.
-- Recording Mode and IR Mode **cannot** be controlled from this plugin — Ubiquiti's official Protect Integration API doesn't expose them (confirmed against the published spec). Use the UniFi Protect app directly for those.
-- Legacy/local admin credentials (see Setup) are required for several features and are stored by Indigo, not sent anywhere else by this plugin — but as with any credential, use a dedicated local-only account, not your main cloud login.
+### Highlights
 
-If something doesn't look right, every major device type has a **"Dump Device Payload to Log"** button in its own configuration dialog (or an equivalent action, for a couple of device types where that fits better) — use it, then open an issue with the result rather than guessing.
+- **Protect** moved to the official Integration API with Bearer-token auth and
+  JSON WebSockets. Motion, smart detect, and doorbell events arrive instantly
+  (~100ms) over the device-update and event subscription streams.
+- **Access** integration rewritten against the official Developer API on its
+  dedicated port (default 12445). Door state, lock/unlock, and access events
+  now actually work.
+- **Network** uses the Integration API by default, with a documented
+  username/password fallback for endpoints not yet exposed by the official
+  Integration API (PoE port mode, client block/unblock, rich device stats).
+  Each method in the Network API class is labelled `[INTEGRATION]` or
+  `[LEGACY]` so it's easy to see when a method can be promoted to the
+  official path as Ubiquiti expands the API surface.
+- **Drive (UNAS)** continues to use legacy auth — there is no official Drive
+  API yet. As soon as one ships, this plugin will adopt it.
+- **Polling architecture rewritten.** Real-time events come via WebSocket, so
+  polling is only used for slow-changing stats (CPU, memory, temperature,
+  fan RPM). Stats and sanity-check intervals are user-configurable in the
+  Controller config UI, with recommended/min/max values shown in the
+  dropdowns.
+- **WebSocket reliability** — exponential reconnect backoff (5s → 5min) and
+  permanent-failure detection so we stop hammering services that aren't
+  available.
+- All `<n>` tags converted to `<Name>` per project conventions.
 
-## What this plugin covers
+### Future roadmap
 
-| UniFi product | What you get |
-|---|---|
-| **Network** | Switches/APs/gateways, clients, individual switch ports (PoE control), firewall policies, traffic routes (policy-based routing), port forwarding, WLAN management, 5G/LTE gateway (U5G-class) cellular status |
-| **Protect** | Cameras (motion, person/vehicle/package, doorbell, audio detection, snapshots, and configuration), sensors (door/window/motion/leak), Alarm Manager (experimental) |
-| **Access** | Door locks — momentary unlock, leave-unlocked, auto-relock, lock |
-| **Drive (UNAS)** | Storage pools and disks, fan control, wake-on-LAN, reboot/shutdown |
+- As Ubiquiti exposes more endpoints in the Network Integration API, those
+  methods will be promoted from `[LEGACY]` to `[INTEGRATION]`.
+- v3.3.0 will add: Protect Lights, Chimes, WLAN device types.
+- When Ubiquiti publishes an official Drive API, that integration will be
+  rebuilt around it.
 
-Real-time events (motion, smart detection, doorbell rings, client connect/disconnect, port link state, door unlock, and a long list of Network health events) arrive instantly over WebSocket connections, not polling. Slower-changing stats (CPU, memory, temperature, throughput, fan RPM) are refreshed on a configurable interval instead.
+---
 
-## Requirements
+## Authentication
 
-- A recent Indigo release (developed and tested against Indigo 2026.1)
-- A UniFi OS console (UDM, UDM Pro, UDR, UNVR, or similar) for Network/Protect/Access
-- A UniFi Drive (UNAS) appliance, separately, if you want Drive features
-- API keys/credentials as described in Setup below
+The plugin uses three optional API keys plus an optional username/password
+pair, depending on which features you enable:
+
+| Feature             | Auth                                                       |
+|---------------------|------------------------------------------------------------|
+| Network (read/full) | **Network Integration API key** + **local admin username/password** |
+| Protect             | **Protect Integration API key** (Bearer)                   |
+| Access              | **Access Developer API key** (Bearer, port 12445)          |
+| Drive (UNAS)        | **Local admin username/password** (no official API yet)    |
+
+### Generating API keys
+
+- **Network and Protect**: in the UniFi OS web UI, go to
+  **Settings → Control Plane → Integrations** and create a key for each.
+- **Access**: open the UniFi Access app → settings → Developer API. Note the
+  port (12445 by default).
+
+### Local admin account
+
+The legacy username/password path **must** be a local-only admin:
+
+1. Settings → Admins → Create New Admin
+2. Set username and password
+3. **Tick "Restrict to local access only"**
+4. Do **not** use a UI.com cloud account
+5. Do **not** enable MFA on this account
+
+This is the most common cause of the HTTP 403 errors seen in earlier versions
+of this plugin.
+
+---
 
 ## Installation
 
-1. Download the latest release and double-click to install, or install manually via Indigo's plugin manager.
-2. Create a **"UniFi Controller (Network)"** device for your main console, and/or a **"UniFi Controller (Drive)"** device for your UNAS, if you have one.
-3. Configure each controller as described below, then use the **Create Devices** buttons in its own configuration dialog (or the equivalent **Discover…** actions) to populate individual devices.
+1. Download `UniFi.indigoPlugin` from the latest release
+2. Double-click to install in Indigo
+3. Enable the plugin
 
-## Setup
+## Configuration
 
-### Network / Protect / Access controller
+### Step 1: Create the Controller device
 
-Create a **UniFi Controller (Network)** device and fill in:
+1. **New Device → UniFi → UniFi Controller**
+2. Fill in:
+   - **Controller IP Address** (e.g. `10.0.1.1` for a UDM Pro)
+   - **HTTPS Port** (443 for UDM Pro, 8443 for self-hosted)
+   - **Site ID** (usually `default`)
+3. Tick the features you want to enable (Network, Protect, Access, Drive)
+4. Paste in the API keys for the enabled features
+5. For Network or Drive, enter the local admin username/password
+6. Configure update intervals (defaults are sensible — 5 min stats, 15 min
+   sanity)
+7. Click **Test All Configured APIs** to verify each path works
+8. Save
 
-- **Connection**: the console's IP address, HTTPS port, and Site ID (`default` unless you run multiple sites).
-- **Features to enable**: tick Network, Protect, and/or Access depending on what this console actually runs.
-- **API Keys**: Network and Protect share a single key, generated from the console's own **Settings → Control Plane → Integrations** page. Access uses a completely separate token, generated from inside the **UniFi Access application itself** (look for an API Token / Integrations menu there) — Access also runs on its own port, 12445 by default.
-- **Legacy username/password**: a number of features aren't available through the official Integration API yet and use a secondary, local-session login instead — PoE port mode toggling, client block/unblock, and richer device stats on the Network side. Use a **local-only admin account** (Settings → Admins → Create New, tick "Restrict to local access only"), not a UI.com cloud account, and not one with MFA enabled. This is the most common cause of HTTP 403 errors if misconfigured.
-- Click **Test Connection** to confirm everything's working before creating any devices.
+### Step 2: Discover devices
 
-### Drive (UNAS) controller
+In the same Controller config dialog, scroll to the **Create Devices** section
+and click the buttons for whichever you want to import:
 
-Create a separate **UniFi Controller (Drive)** device — the UNAS is its own appliance with its own login, independent of the Network console above:
+- **Cameras** — Protect cameras (one device per camera)
+- **Sensors** — Protect sensors (door/window, motion, environmental)
+- **Network Devices** — switches, APs, gateways
+- **Access Doors** — UniFi Access doors
+- **UNAS Device** — single device exposing storage stats
+- **UNAS Fan** — dimmer-style device for fan mode (low/balanced/high)
 
-- **Connection + Authentication**: IP address and port, then either an API key (Settings → Control Plane → Integrations, on the UNAS itself) or local admin username/password if your UNAS firmware doesn't yet support API keys.
-- **SSH (fan control only)**: the UNAS's own REST API for fan control is currently read-only on UniFi firmware — writes return an HTTP error. To actually change fan modes, this plugin deploys a small helper service to the UNAS over SSH. Enable SSH on the UNAS (Settings → Control Plane → Console) and provide credentials here, then use the **Deploy fan control** button. Leave this section blank if you only want monitoring, not control.
+### Step 3: Discover ports (optional)
 
-### Creating devices
+To create devices for individual switch ports:
 
-Both controller types have **Create Devices** buttons directly in their own configuration dialog (cameras, sensors, network devices, access doors, storage pools, disks, the fan), and most device types also have a matching **Discover…** action for bulk creation via an Action Group — useful for re-running discovery later without reopening the controller's dialog. Both approaches skip devices that already exist rather than creating duplicates.
+1. Go to **Plugins → UniFi → Discover Ports** (if menu present), or open the
+   Controller and use the port discovery action.
+2. Pick the parent switch, click discover.
 
-## Features in detail
+Port devices respect a **Control Mode** prop:
+- `poe` (default): on/off toggles PoE auto/off
+- `link`: on/off enables/disables the port
+- `powercycle`: on triggers power-cycle, off does nothing
 
-### Network devices, clients, and ports
+---
 
-Switches, access points, and gateways come in as devices reporting online/offline status, CPU/memory/temperature, uptime, and more. Ports can be individually enabled/disabled, power-cycled, or have their PoE mode changed. Clients can be blocked, unblocked, or disconnected, and a built-in purge tool helps manage the buildup of randomized-MAC devices (iPhones, Android phones, and Windows machines rotating MACs for privacy) that accumulate over time — with dry-run support before anything is actually removed.
+## Real-time vs polled updates
 
-### Firewall Policies, Traffic Routes, Port Forwarding, WLANs
+| Update                                      | Method     |
+|---------------------------------------------|------------|
+| Camera: motion start/end                    | WebSocket  |
+| Camera: person/vehicle/package detect       | WebSocket  |
+| Camera: doorbell ring                       | WebSocket  |
+| Camera: connection status                   | WebSocket  |
+| Sensor: motion / contact / alarm            | WebSocket  |
+| Network device: connect/disconnect          | WebSocket  |
+| Switch port: link state, PoE state          | WebSocket  |
+| Client: connect / disconnect / roam         | WebSocket  |
+| Door: lock / unlock                         | WebSocket  |
+| Camera/device: CPU, memory, temperature     | Polled (stats interval)     |
+| UNAS: storage, RAID, disk health            | Polled (stats interval)     |
+| Anything missed by WebSocket                | Polled (sanity interval)    |
 
-Pick any of your own custom firewall policies, policy-based traffic routes, port forward rules, or WLANs from a live dropdown (built-in/predefined policies are filtered out — there are usually dozens, and toggling them isn't useful from automation) and control them as simple on/off devices. WLAN devices also support a dedicated password-change action.
+Stats and sanity intervals are configurable per-controller from the dropdowns
+in the Controller config. The `★` markers indicate recommended values.
 
-### 5G/LTE gateway
+---
 
-If you have a U5G-class cellular gateway, it reports signal strength, carrier, radio technology, data usage, and roaming status alongside the usual network-device stats.
+## Architecture notes
 
-### Protect cameras
+### Why both Integration API and legacy?
 
-Motion, person/vehicle/package detection, and doorbell rings arrive as live-updating states and triggers. Audio detection (via the camera's own microphone — no separate sensor needed) covers smoke alarms, CO alarms, sirens, glass breaking, burglar alarms, car horns, barking, speech, and baby crying; each type needs enabling via the **Set Smart Detection Types** action, same as object detection. An `eventFeedLive` state tracks whether the live event connection is actually up, so a dropped connection and a genuinely quiet house are never confused with each other.
+The Network Integration API is currently narrower than the legacy
+cookie-auth API. It doesn't yet expose `port_table`, `radio_table`, PoE port
+overrides, client block/unblock, or per-AP client counts. Until it does,
+Network device state monitoring needs the legacy path. We use the Integration
+API for actions where it works, and legacy as a documented bridge.
 
-Also supported: snapshots, reboot, status LED, on-screen overlays (name/date/logo), a custom LCD status message (doorbell hardware), HDR mode, microphone volume, video mode (only options this specific camera actually supports are offered), and RTSP stream URLs for external viewers.
+In the source code, every Network API method is labelled `[INTEGRATION]` or
+`[LEGACY]`, so promoting a method from one to the other is a one-place
+change.
 
-### Protect sensors
+### Why no Drive API?
 
-Door/window/garage contact, motion, leak, and general-purpose sensors, with temperature/humidity/light readings where supported. Each sensor's primary on/off state is picked sensibly by its mount type automatically, or can be pinned explicitly (Open/Closed, Motion, Leak, Alarm) if the automatic choice isn't what you want for a particular sensor.
+Ubiquiti has not yet published an official UniFi Drive (UNAS) API. The
+plugin uses unofficial reverse-engineered endpoints over the same legacy
+session as Network. When an official API ships, this will be rebuilt.
 
-### Alarm Manager — experimental
+### Why is the Access port different?
 
-Arm/disarm by profile (Home/Away/Night-style), built from an undocumented endpoint with no real hardware available to verify it against — see the warning at the top of this README before relying on it. Separately, a genuinely **official** "Trigger Alarm Manager Webhook" action fires any alarm you've already configured with a webhook trigger inside Protect itself — this doesn't arm or disarm anything on its own, it just fires whatever you've set up.
+UniFi Access exposes its developer API on a dedicated port (default 12445)
+rather than going through the main UniFi OS proxy. The plugin connects
+directly to that port with Bearer auth.
 
-### Access doors
+---
 
-Lock and unlock, with a configurable auto-relock timer for momentary unlocks (it re-locks on its own after a short window if the door's never opened, or waits for the door to close again if it is) and a separate "leave unlocked" mode for when you want the door to stay open until explicitly locked again.
+## Triggers (Events)
 
-### Drive (UNAS)
+- **Camera**: motion, person, vehicle, package, doorbell ring, connect,
+  disconnect, became dark, became light
+- **Sensor**: motion, contact opened, contact closed, alarm triggered
+- **Network device**: came online, went offline
+- **Port**: link up, link down, PoE enabled, PoE disabled
+- **Client**: connected, disconnected, blocked, unblocked
+- **Door**: locked, unlocked
 
-Storage pools and individual disks report capacity, usage, health, and temperature. Fan control (once deployed via SSH, see Setup) lets you pick Quiet/Balance/Cooling/Default modes and reports real RPM per fan. Reboot, shutdown, and wake-on-LAN are also available.
+---
 
-### Diagnostics
+## Actions
 
-Almost every device type has a **"Dump Device Payload to Log"** button (in its config dialog) or action that logs the complete raw data UniFi is actually reporting — no debug mode required. This is the fastest way to get useful information into a bug report if a state looks wrong, blank, or missing. Debug logging (plugin config) adds further detail — API request paths, WebSocket reconnect attempts, and per-event timing — on top of that.
+- **Camera**: set recording mode, set IR mode, status light, overlays,
+  status message, detections, reboot, take snapshot
+- **Network device**: restart, enable/disable/toggle, set/toggle LED,
+  locate (flash LEDs)
+- **Port**: enable, disable, power-cycle, set PoE mode
+- **Client**: block, unblock, reconnect
+- **Access**: unlock door
 
-## Why both official API and legacy auth?
+Discovery actions:
 
-Ubiquiti's official Integration APIs are growing but still don't cover everything — notably PoE port mode, client block/unblock, and richer Network device stats, and (for Drive/UNAS) there's no official API at all yet. Where the official API covers a feature, this plugin uses it; where it doesn't, a secondary local-session login bridges the gap, clearly labelled in the source as `[INTEGRATION]` or `[LEGACY]` so it's obvious which path is in use and easy to migrate a given feature across as Ubiquiti's own API coverage expands.
+- Discover all clients (with last-seen filter: 24h, 7d, 30d, 90d, any)
+- Create unknown clients (guests etc.)
+- Remove missing clients (cleanup)
 
-## Known limitations
+---
 
-- Recording Mode and IR Mode cannot be changed — not exposed by the official Protect API.
-- Traffic Rules and DPI app/category restrictions aren't built — on current UDM-class firmware, both appear to have been absorbed into the newer zone-based firewall and policy-routing systems this plugin already supports, rather than remaining distinct, live features worth building against.
-- Two-way audio ("talkback") isn't built into this plugin — if you need it, HomeKit's own native camera audio (via a HomeKit bridge plugin) already covers this well.
-- Guest voucher creation isn't built yet.
-- Chimes and Protect Viewers (ViewPorts) aren't supported as device types yet.
+## Logging
 
-See `ROADMAP.md` in this repository for the full, ongoing detail behind every item above, plus everything that's been confirmed, built, investigated, and deliberately left out along the way.
+Enable **Show debug info** in the plugin config to see verbose API and
+WebSocket logging. Debug logs include API request paths, WebSocket reconnect
+attempts, state-change-trigger firing, and per-device update timing. Default
+logging is concise — connection status, errors, and major events only.
+
+---
 
 ## License
 
-MIT. See `LICENSE`.
+MIT License. See LICENSE.
 
 ## Acknowledgements
 
-Built with reference to several other MIT-licensed open-source projects and community research along the way — full attribution for each is recorded in `ROADMAP.md` at the point it was used, including the openHAB and Home Assistant projects' own documentation of the Protect event stream shape, and the wider UniFi developer community's reverse-engineering of UNAS/Drive endpoints in the continued absence of an official API.
-
-## Support
-
-Open an issue on this repository. Including the output of the relevant device's "Dump Device Payload to Log" is the single most useful thing you can attach.
+- Thanks to the openHAB and Home Assistant projects for documenting the
+  Protect Integration API event stream shape.
+- Thanks to the UniFi developer community for reverse-engineering Drive
+  endpoints in the absence of an official API.
