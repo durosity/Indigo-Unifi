@@ -4,6 +4,142 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.26] - "Event feed disconnected" warnings fired on routine reconnects
+
+User report after 3.12.23: "Protect event feed disconnected" / "restored" appearing
+roughly every minute. The feed itself was fine (doorbell presses registered).
+
+- **Cause:** Protect deliberately closes its event/device subscriptions every minute
+  or two, and the plugin reconnects within a second or two - behaviour this plugin
+  has long known about (see `UnifiWebSocket._read_frames`). The feed-drop warning
+  added in 3.12.23 treated each of those routine reconnects as an outage. Reproduced
+  in simulation: 12 routine reconnect cycles produced 12 warning/restored pairs.
+- **Older side effect, same cause:** whenever the 5-second health check happened to
+  land inside a reconnect gap it declared the feed down and reset `motionDetected`,
+  `personDetected` and the other live-event states to False - wiping an ongoing
+  motion or detection mid-event. Present since `eventFeedLive` was introduced; only
+  invisible because nothing was logged.
+- **Fix:** the feed only counts as down once it has been gone for more than 30
+  seconds (`EVENT_FEED_GRACE_SEC`). Routine reconnects are now silent and leave
+  states alone. A genuine outage (Protect restarting) is still reported: one
+  warning once the 30s have passed, one "restored" line on recovery, and the
+  live-event states cleared exactly as before.
+- **Narrower window for lost events:** after Protect cleanly closes a connection
+  that had been up for 10 seconds or more, the plugin now reconnects immediately
+  instead of waiting a fixed 1 second. That second was time in which an event - a
+  doorbell ring - could be lost. Short-lived connections still wait 1s so a server
+  that closes every new connection can't cause a tight reconnect loop. Applies to
+  all of the plugin's WebSockets (Network, Protect, Access).
+- Tested with a fake clock: routine reconnects (12 cycles) log nothing and leave
+  state alone; a 40s outage logs exactly one warning and one recovery line; the
+  reconnect-delay rules hold at the 10s boundary. 13/13 pass on this version,
+  versus 7/13 on 3.12.25. The startup-retry (59) and WebSocket/doorbell suites
+  still pass.
+
+## [3.12.25] - Nothing stays dead because it was unavailable at startup
+
+Follow-on to 3.12.24 (which did this for Access only). Audited every connection
+the plugin makes at startup for the same flaw - "try once, and if the service
+isn't answering right now, give up until someone reloads the plugin" - and fixed
+each one. Realistic triggers: the Mac booting before the console after a power
+cut, a console or UNAS update/restart, an app (Protect, Access) restarting.
+
+- **Protect** (previously one-shot): if it isn't answering at startup, the
+  controller still connects (Network etc. are unaffected) and Protect is retried
+  in the background - first after 30s, doubling up to every 5 minutes, on its own
+  thread so it can't stall polling. On success it opens the devices/events
+  sockets, links every existing camera, sensor, package camera and alarm profile,
+  and logs once. Until then those devices show "Waiting for Protect (retrying)"
+  instead of "Error: Protect not enabled".
+- **Protect fast-motion channel**: if Protect connected but the legacy login
+  didn't work that time, the channel used to be skipped for good. It's now
+  retried separately.
+- **UNAS** (previously the worst case): an unreachable UNAS at startup logged an
+  error and returned *before the controller was registered* - and the poll loop
+  only visits registered controllers, so nothing could ever retry it. A
+  controller that fails to start in a retryable way is now retried in the
+  background until it connects. Failures retrying can't fix (bad credentials,
+  missing config) still stop immediately with a clear error.
+- **Main controller, unexpected error mid-start**: same "never registered, never
+  retried" problem, and it also leaked any sockets it had already opened. Those
+  are now stopped, and the start is retried.
+- **Access** folded into the same mechanism as Protect (behaviour as in 3.12.24).
+- **Broader error handling at startup.** Handlers only caught `UnifiAPIError`, but
+  a 404 is a separate exception class, and urllib doesn't wrap every low-level
+  failure (a connection reset or read timeout while reading a response arrives
+  as a raw OSError / http.client exception). Any of those at startup used to
+  abort the whole controller connection. They are now treated as "unavailable".
+- **Quiet while retrying.** The first failure is logged once, with "will keep
+  retrying in the background"; later failed attempts log at debug only, so a
+  long outage doesn't fill the log. Success logs once.
+- Tested with simulated outcomes (refused, 404, connection reset, remote
+  disconnect, timeout, bad credentials, down-then-up, backoff cap, controller
+  stopped mid-attempt, device deleted/disabled/stopped, socket cleanup): 59/59
+  pass, and the 3.12.23 WebSocket/doorbell checks still pass. Not yet exercised
+  against a real console or UNAS restart.
+
+## [3.12.24] - Access no longer gives up if it isn't reachable at startup
+
+Hardening ahead of Protect 8.0, where Ubiquiti has announced that UniFi Access
+merges into Protect (no release date or API details published yet). This plugin
+talks to Access through its own developer API, so it needs to cope with Access
+being absent, restarting or changing - and until now it didn't.
+
+- **Retry in the background.** If the Access Developer API wasn't answering when
+  the plugin started (Access restarting, the Mac booting before the console had
+  finished), the plugin logged one warning and never tried again, leaving door
+  devices offline until a manual reload. It now retries - first after 30s,
+  doubling up to every 5 minutes - on its own thread, so a slow connection can't
+  stall the poll loop. On success it connects the Access notification socket,
+  links up the existing door devices, and logs a single info line. While waiting,
+  door devices show "Waiting for Access (retrying)" instead of the misleading
+  "Error: Access not enabled". A rejected token still stops retrying with a clear
+  error, since retrying can't fix that.
+- **A 404 from Access no longer takes the whole controller down.** The Access
+  error handler caught two of the three exception types the Access client can
+  raise; a 404 (`UnifiNotFoundError`, a separate class from `UnifiAPIError`)
+  escaped to the outer handler, which abandoned the *entire* controller
+  connection - Network and Protect included - over an optional integration. It is
+  now treated as "Access unavailable" and the rest of the controller connects
+  normally. This is exactly the failure a removed or moved Access API could cause.
+- Tested with simulated Access outcomes (refused, 404, bad token, down-then-up,
+  backoff cap, controller stopped mid-attempt): 21/21 checks pass. Not yet
+  exercised against a real Access restart.
+
+## [3.12.23] - Event feed no longer dies for good when Protect restarts
+
+User report: the doorbell stopped registering rings. The device dump showed
+the last ring on Dec 5, the last motion on Dec 8, and `eventFeedLive` false -
+so the whole Protect event feed was down (motion, person/vehicle/package,
+audio and rings alike), not just the doorbell.
+
+- **Root cause (long-standing):** the WebSocket reconnect loop treated a
+  502, 503 or 404 on reconnect as *permanent* and stopped for good. UniFi OS
+  answers 502/503 while an app behind it (Protect, Network, Access) is
+  restarting - an update, a camera firmware change, a crash - so a single
+  reconnect attempt that landed mid-restart killed that socket until the
+  plugin was reloaded. The only trace was a debug-level log line.
+  Now: if a socket has *ever* connected, 502/503/404 and 401/403 are treated
+  as transient and retried with the usual backoff. A genuinely permanent
+  failure (404 or a rejected key on the very first attempt) still stops, but
+  now says so at warning level instead of silently.
+- **New:** one warning when the Protect event feed drops and one info line
+  when it recovers (per controller, not per camera or per tick), so an outage
+  can't pass unnoticed again.
+- **Bug I introduced in 3.12.22, fixed:** the state-write helper compared new
+  values against the device object it was handed, but Indigo device objects
+  are snapshots. The doorbell's 5-second auto-clear used an object captured
+  *before* the ring, saw `doorbellRinging` as already False, and skipped the
+  write - so after the first ring it would have stayed True indefinitely.
+  The helper now always diffs against the server's current copy, which also
+  protects every other long-lived device reference (e.g. controller devices
+  stored at startup).
+- Verified with a simulated-socket test of both versions: on 3.12.22 a single
+  503 after a good connection ended the socket permanently and the doorbell
+  clear was dropped; on 3.12.23 the socket reconnects and the clear is
+  written (15/15 checks pass). Not yet exercised against a real Protect
+  restart.
+
 ## [3.12.22] - Plugin-wide state-write reduction
 
 User measured this directly via SQL Logger history: every state was being

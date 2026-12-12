@@ -6,6 +6,33 @@ this plugin doesn't cover yet. Commit this file so it survives between work
 sessions - a prior version of this list (DOCS_TODO.md) was lost because it
 was never added to a release.
 
+## Protect 8.0: UniFi Access merges into Protect - WAITING (announced, not released)
+
+Ubiquiti's Protect 7.4 announcement (Dec 2, 2026) says that with Protect 8.0
+"UniFi Access merges into Protect". As of the sources checked in Dec 2026 there
+was no 8.0 release date, version notes, or word on what happens to the Access
+Developer API, door IDs, or existing Access setups. Decision: change nothing in
+the plugin until 8.0 details are published, then review them before updating.
+
+What depends on Access today: Access Door devices, unlock / unlock-and-leave /
+lock actions, the door locked/unlocked triggers, door auto-relock, door discovery
+- all via Access's own developer API (separate port, separate token, own
+notification socket). Network, Protect cameras/rings and the UNAS are unaffected.
+Possible outcomes (a reading, not announced): API unchanged (nothing to do);
+API moves or changes (add support for the new one); door IDs change (re-run door
+discovery, add a re-link helper).
+
+Hardening done ahead of time (3.12.24-3.12.25): Access/Protect/UNAS now retry in
+the background if unavailable at startup, and a 404 from Access no longer aborts
+the whole controller connection - so an upgrade that briefly takes Access away or
+moves its API degrades to "doors waiting" rather than taking the plugin down.
+
+Before updating Protect to 8.0: take a console backup, and consider pausing
+automatic application updates until the release notes have been read. Protect 7.4
+itself (needs UniFi OS 6.1+) contains changes that can't be undone (Global
+Automations only; detection-confidence verification removed) - read before
+accepting it.
+
 ## Matter Node / Thread status (3.12.19-3.12.20) - DONE
 
 UniFi Network 11 added Matter/Thread border router functionality.

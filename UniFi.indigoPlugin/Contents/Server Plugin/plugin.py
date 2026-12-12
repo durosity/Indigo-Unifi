@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.22
+# Version: 3.12.26
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
+import http.client
 from http.cookiejar import CookieJar
 
 
@@ -36,7 +37,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.22"
+PLUGIN_VERSION       = "3.12.26"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -52,6 +53,18 @@ DOOR_RELOCK_TIMEOUT_SEC      = 10    # momentary-unlock auto-relock window
 WS_RECONNECT_INITIAL_SEC     = 5
 WS_RECONNECT_MAX_SEC         = 300
 WS_RECONNECT_BACKOFF_FACTOR  = 2
+
+# Protect closes its event/device subscriptions on its own every minute or two
+# and we reconnect within a second or so. That's routine, not an outage, so the
+# events feed only counts as DOWN (eventFeedLive False, motion/detection states
+# cleared, a warning logged) once it has been gone longer than this.
+EVENT_FEED_GRACE_SEC         = 30
+
+# If a service (Protect, Access) or a whole controller (UNAS, or the main
+# controller after an unexpected error) isn't answering when it starts, keep
+# trying in the background: first retry after 30s, doubling up to every 5 min.
+RETRY_INITIAL_SEC            = 30
+RETRY_MAX_SEC                = 300
 
 # Dead-connection detection: a TCP connection can go "half-open" (the far
 # end stops responding but never sends a close/RST - common behind NAT,
@@ -139,6 +152,15 @@ class UnifiNotFoundError(Exception):
 
 class UnifiAPIError(Exception):
     """Generic API failure."""
+
+
+# Everything a startup/connect attempt can reasonably raise when a service simply
+# isn't answering. UnifiNotFoundError is a SEPARATE class from UnifiAPIError (a
+# 404 used to escape handlers that only caught UnifiAPIError and abort the whole
+# controller start), and urllib doesn't wrap every low-level failure in URLError:
+# a connection reset or read timeout while reading a response arrives as a raw
+# OSError / http.client exception. All of these mean "unavailable - try later".
+_TRANSIENT_ERRORS = (UnifiAPIError, UnifiNotFoundError, OSError, http.client.HTTPException)
 
 
 # ============================================================================
@@ -2562,6 +2584,11 @@ class UnifiWebSocket:
         self.thread       = None
         self.stop_flag    = False
         self.connected    = False
+        # True once ANY handshake has succeeded on this socket. Decides
+        # whether a later 404/502/503/401/403 is a permanent "this endpoint
+        # doesn't exist / my credentials are wrong" (never worked) or just
+        # the service restarting underneath us (worked before - keep trying).
+        self._ever_connected = False
         self._clean_close = False  # set True by _read_frames when the
                                    # server (not an error) ended the
                                    # connection; tells _loop to skip the
@@ -2590,10 +2617,13 @@ class UnifiWebSocket:
     def _loop(self):
         while not self.stop_flag:
             sock = None
+            connected_at = None
             self._clean_close = False
             try:
                 sock = self._connect_and_handshake()
                 self.connected = True
+                self._ever_connected = True
+                connected_at = time.time()
                 self._backoff  = WS_RECONNECT_INITIAL_SEC  # reset on success
 
                 if self.debug:
@@ -2601,9 +2631,16 @@ class UnifiWebSocket:
 
                 self._read_frames(sock)
             except _PermanentWSFailure as e:
-                # Service not available / 502 / 503 / 404 - stop trying
-                if self.debug:
-                    self.logger.debug(f"[{self.label}] WebSocket permanently unavailable: {e}")
+                # 404 on the very first connection attempt - this endpoint
+                # doesn't exist on this controller, so retrying is pointless.
+                # (Only raised when the socket has NEVER connected; see
+                # _connect_and_handshake.) Logged as a warning rather than
+                # debug-only: it's rare, and a socket that silently stops
+                # for good is exactly how an event feed used to die unnoticed.
+                self.logger.warning(
+                    f"[{self.label}] WebSocket unavailable ({e}) - not retrying. "
+                    f"Reload the plugin to try again."
+                )
                 self.stop_flag = True
                 break
             except _WSAuthFailure as e:
@@ -2622,10 +2659,19 @@ class UnifiWebSocket:
                     except Exception as refresh_err:
                         if self.debug:
                             self.logger.debug(f"[{self.label}] Auth refresh failed: {refresh_err}")
-                else:
+                elif self._ever_connected:
+                    # Worked before, so this is far more likely the service
+                    # restarting (auth briefly unavailable) than a credential
+                    # that was valid a minute ago being revoked. Keep trying
+                    # with normal backoff rather than dying silently.
                     if self.debug:
-                        self.logger.debug(f"[{self.label}] WebSocket unauthorized ({e}), "
-                                          f"no refresh available - giving up")
+                        self.logger.debug(f"[{self.label}] WebSocket unauthorized ({e}) after "
+                                          f"previously connecting - will retry")
+                else:
+                    self.logger.warning(
+                        f"[{self.label}] WebSocket rejected our credentials ({e}) - not retrying. "
+                        f"Check the API key, then reload the plugin."
+                    )
                     self.stop_flag = True
                     break
             except Exception as e:
@@ -2649,11 +2695,17 @@ class UnifiWebSocket:
                 # actual connectivity problems. A short fixed delay (rather
                 # than reconnecting instantly) just guards against a tight
                 # loop in the unlikely case the server closes every new
-                # connection immediately. Deliberately does NOT touch
-                # self._backoff - a genuine failure right after a clean
-                # close should still back off from a clean slate, not from
-                # wherever backoff happened to be.
-                time.sleep(1)
+                # connection immediately - so it only applies if the
+                # connection was short-lived. After a connection that lasted
+                # (Protect cycling its subscriptions on a schedule), reconnect
+                # at once: every second spent waiting is a second in which an
+                # event - a doorbell ring - is simply lost. Deliberately does
+                # NOT touch self._backoff - a genuine failure right after a
+                # clean close should still back off from a clean slate, not
+                # from wherever backoff happened to be.
+                lived = (time.time() - connected_at) if connected_at is not None else 0
+                if lived < 10:
+                    time.sleep(1)
             else:
                 # Exponential backoff
                 time.sleep(self._backoff)
@@ -2705,10 +2757,19 @@ class UnifiWebSocket:
 
         status_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
         if " 101 " not in status_line and not status_line.endswith(" 101"):
-            # 404/502/503: the endpoint doesn't exist or the service is down.
-            # Retrying won't change either outcome - genuinely permanent.
-            if "502" in status_line or "503" in status_line or "404" in status_line:
+            # 404 on a socket that has never connected: the endpoint doesn't
+            # exist here, retrying won't change that - genuinely permanent.
+            if "404" in status_line and not self._ever_connected:
                 raise _PermanentWSFailure(status_line)
+            # 502/503 (and a 404 after it HAS connected): UniFi OS's proxy
+            # answers these while the app behind it (Protect, Network...) is
+            # restarting - an update, a camera firmware change, a crash. That
+            # is transient by nature. These used to be treated as permanent,
+            # so one reconnect attempt that landed mid-restart killed the
+            # socket for good and left motion/doorbell/detections dead until
+            # the plugin was reloaded - with nothing in the log.
+            if "502" in status_line or "503" in status_line or "404" in status_line:
+                raise UnifiAPIError(f"WebSocket service unavailable ({status_line}) - will retry")
             # 401/403: rejected credentials. For session-based (cookie) auth
             # this commonly just means the session expired - potentially
             # self-healing, not necessarily permanent. See _WSAuthFailure.
@@ -2893,6 +2954,8 @@ class Plugin(indigo.PluginBase):
 
         # Per-controller state. See controllers dict structure below.
         self.controllers       = {}
+        self._pending_starts   = {}   # dev_id -> retry state for controllers that failed to start
+        self._start_locks      = {}   # dev_id -> Lock serialising start attempts for that controller
 
         # Track deleted client MACs to prevent auto-recreation
         self.deleted_clients   = set(pluginPrefs.get("deletedClients", []))
@@ -3023,11 +3086,23 @@ class Plugin(indigo.PluginBase):
         """
         if not states:
             return
-        changed = [s for s in states if dev.states.get(s.get("key")) != s.get("value")]
+        # Indigo device objects are snapshots: dev.states is frozen at the
+        # moment the object was fetched. Callers often hold one for a while
+        # (a Timer that fires seconds later, controller["device"] stored at
+        # startup), so diffing against it can compare to a long-gone value and
+        # wrongly drop a real change - e.g. the doorbell's 5s auto-clear saw
+        # its stale "already False" copy and skipped clearing doorbellRinging
+        # (3.12.22 bug, fixed in 3.12.23). Always diff against the server's
+        # current copy.
+        try:
+            current = indigo.devices[dev.id]
+        except Exception:
+            current = dev
+        changed = [s for s in states if current.states.get(s.get("key")) != s.get("value")]
         if not changed:
             return
         try:
-            dev.updateStatesOnServer(changed)
+            current.updateStatesOnServer(changed)
         except Exception as e:
             if self.debug:
                 self.logger.debug(f"_apply_device_states({dev.name}) failed: {e}")
@@ -3107,10 +3182,14 @@ class Plugin(indigo.PluginBase):
                 self.logger.debug(f"{dev.name}: stateListOrDisplayStateIdChanged() failed: {e}")
 
         type_id = dev.deviceTypeId
-        if type_id == "unifiController":
-            self._start_controller(dev)
-        elif type_id == "unifiDriveController":
-            self._start_drive_controller(dev)
+        if type_id in ("unifiController", "unifiDriveController"):
+            with self._start_lock_for(dev.id):
+                # A fresh start supersedes any pending background retry, and a
+                # retry may have connected this controller moments ago.
+                self._pending_starts.pop(dev.id, None)
+                if dev.id in self.controllers:
+                    self._stop_controller(dev.id)
+                self._run_start(dev)
         elif type_id == "protectCamera":
             self._setup_camera_link(dev)
         elif type_id == "protectSensor":
@@ -3148,6 +3227,7 @@ class Plugin(indigo.PluginBase):
 
     def deviceStopComm(self, dev):
         if dev.deviceTypeId in ("unifiController", "unifiDriveController"):
+            self._pending_starts.pop(dev.id, None)   # no retrying a controller that's being stopped
             self._stop_controller(dev.id)
 
     # ------------------------------------------------------------------
@@ -3156,6 +3236,7 @@ class Plugin(indigo.PluginBase):
 
     def _start_controller(self, dev):
         """Initialize a controller from its config."""
+        controller = None   # visible to the except below, for cleanup + retry decisions
         try:
             address     = dev.pluginProps.get("address", "").strip()
             port        = int(dev.pluginProps.get("port", DEFAULT_HTTPS_PORT) or DEFAULT_HTTPS_PORT)
@@ -3248,7 +3329,7 @@ class Plugin(indigo.PluginBase):
                     except UnifiAuthError as e:
                         self.logger.warning(f"{dev.name}: Network Integration API key invalid: {e}")
                         tried.append("integration")
-                    except UnifiAPIError as e:
+                    except _TRANSIENT_ERRORS as e:
                         self.logger.warning(f"{dev.name}: Network Integration API unavailable: {e}")
                         tried.append("integration")
 
@@ -3258,7 +3339,7 @@ class Plugin(indigo.PluginBase):
                         self.logger.info(f"{dev.name}: Network legacy auth OK")
                     except UnifiAuthError as e:
                         self.logger.error(f"{dev.name}: Network legacy auth failed: {e}")
-                    except UnifiAPIError as e:
+                    except _TRANSIENT_ERRORS as e:
                         self.logger.warning(f"{dev.name}: Network legacy auth unavailable: {e}")
 
                 # Network WebSocket (legacy events stream) - real-time client/device updates
@@ -3290,89 +3371,25 @@ class Plugin(indigo.PluginBase):
 
             # ---- Protect API ----
             if enable_protect and protect_api_key:
-                try:
-                    protect_api = UnifiProtectAPI(
-                        address, port, protect_api_key,
-                        username=legacy_user, password=legacy_pass,
-                        verify_ssl=verify_ssl, logger=self.logger, debug=self.debug,
-                    )
-                    protect_api.test_connection()
-                    protect_api.refresh_cache()
-                    controller["protect_api"] = protect_api
-                    legacy_note = ""
-                    if legacy_user and legacy_pass:
-                        legacy_note = (
-                            " + legacy bootstrap OK" if protect_api.legacy_logged_in
-                            else " (legacy bootstrap unavailable - monitoring-only fields will stay blank)"
-                        )
-                    self.logger.info(f"{dev.name}: Protect Integration API OK "
-                                     f"({len(protect_api.get_cameras())} cameras, "
-                                     f"{len(protect_api.get_sensors())} sensors)"
-                                     f"{legacy_note}")
-
-                    # Subscribe to device updates and events streams
-                    controller["protect_events_ws"] = None
-                    for ws_path, handler, label in [
-                        (UnifiProtectAPI.WS_DEVICES, self._on_protect_devices_ws, "protect-devices"),
-                        (UnifiProtectAPI.WS_EVENTS,  self._on_protect_events_ws,  "protect-events"),
-                    ]:
-                        ws = UnifiWebSocket(
-                            host=address, port=port,
-                            ws_path=ws_path,
-                            ssl_context=protect_api.ssl_context,
-                            on_message=lambda msg, cid=dev.id, h=handler: h(cid, msg),
-                            logger=self.logger,
-                            cookies=None,
-                            api_key=protect_api_key,
-                            debug=self.debug,
-                            label=f"{dev.name}-{label}",
-                        )
-                        ws.start()
-                        controller["websockets"].append(ws)
-                        # Tracked explicitly (same pattern as
-                        # protect_private_ws) so eventFeedLive can check
-                        # this one specifically, not just "some socket for
-                        # this controller is up" - the devices socket
-                        # being fine says nothing about whether motion/
-                        # audio events are actually arriving.
-                        if label == "protect-events":
-                            controller["protect_events_ws"] = ws
-
-                    # Optional fast-motion path: the private update channel,
-                    # reusing the SAME session the bootstrap login already
-                    # established (no separate auth needed). Only attempted
-                    # if that login actually succeeded - entirely additive,
-                    # motion still works via the official events WS above
-                    # if this isn't available or doesn't connect for any
-                    # reason (see the live .connected check in
-                    # _on_protect_events_ws).
-                    controller["protect_private_ws"] = None
-                    if protect_api.legacy_logged_in:
-                        try:
-                            private_ws = UnifiWebSocket(
-                                host=address, port=port,
-                                ws_path=UnifiProtectAPI.WS_PRIVATE_UPDATES,
-                                ssl_context=protect_api.ssl_context,
-                                on_message=lambda msg, cid=dev.id: self._on_protect_private_ws(cid, msg),
-                                logger=self.logger,
-                                cookies=protect_api.legacy_cookies,
-                                binary_passthrough=True,
-                                debug=self.debug,
-                                label=f"{dev.name}-protect-private",
-                                on_auth_failure=protect_api._legacy_login,
-                            )
-                            private_ws.start()
-                            controller["websockets"].append(private_ws)
-                            controller["protect_private_ws"] = private_ws
-                            self.logger.info(f"{dev.name}: Protect fast motion path connected "
-                                             f"(private update channel)")
-                        except Exception as e:
-                            self.logger.warning(f"{dev.name}: Protect fast motion path unavailable "
-                                                f"(falling back to official events for motion): {e}")
-                except UnifiAuthError as e:
-                    self.logger.error(f"{dev.name}: Protect API auth failed: {e}")
-                except UnifiAPIError as e:
-                    self.logger.warning(f"{dev.name}: Protect API unavailable: {e}")
+                protect_cfg = {
+                    "address": address, "port": port, "api_key": protect_api_key,
+                    "legacy_user": legacy_user, "legacy_pass": legacy_pass,
+                    "verify_ssl": verify_ssl,
+                }
+                status, detail = self._connect_protect(dev.name, dev.id, controller, **protect_cfg)
+                if status == "ok":
+                    self.logger.info(f"{dev.name}: Protect Integration API OK {detail}")
+                elif status == "auth":
+                    self.logger.error(f"{dev.name}: Protect API auth failed: {detail}")
+                else:
+                    # Not answering (console still starting, Protect restarting).
+                    # Protect is optional, so the rest of this controller carries
+                    # on - and we keep trying in the background rather than
+                    # leaving every camera offline until a manual reload.
+                    self.logger.warning(
+                        f"{dev.name}: Protect API unavailable: {detail} - "
+                        f"will keep retrying in the background")
+                    self._schedule_service_retry(controller, "protect", protect_cfg)
             elif enable_protect:
                 self.logger.warning(f"{dev.name}: Protect enabled but no API key configured")
 
@@ -3380,33 +3397,18 @@ class Plugin(indigo.PluginBase):
             # Access has a separate API server on its own port (12445), using a
             # separate API token generated from inside the UniFi Access app.
             if enable_access and access_api_key:
-                try:
-                    access_api = UnifiAccessAPI(
-                        address, access_port, access_api_key,
-                        verify_ssl=verify_ssl, logger=self.logger, debug=self.debug,
-                    )
-                    access_api.test_connection()
-                    controller["access_api"] = access_api
+                access_cfg = {"address": address, "port": access_port,
+                              "api_key": access_api_key, "verify_ssl": verify_ssl}
+                status, detail = self._connect_access(dev.name, dev.id, controller, **access_cfg)
+                if status == "ok":
                     self.logger.info(f"{dev.name}: Access Developer API OK")
-
-                    # Subscribe to door notifications.
-                    ws = UnifiWebSocket(
-                        host=address, port=access_port,
-                        ws_path="/api/v1/developer/devices/notifications",
-                        ssl_context=access_api.ssl_context,
-                        on_message=lambda msg, cid=dev.id: self._on_access_ws(cid, msg),
-                        logger=self.logger,
-                        cookies=None,
-                        bearer_token=access_api_key,
-                        debug=self.debug,
-                        label=f"{dev.name}-access",
-                    )
-                    ws.start()
-                    controller["websockets"].append(ws)
-                except UnifiAuthError as e:
-                    self.logger.error(f"{dev.name}: Access API auth failed: {e}")
-                except UnifiAPIError as e:
-                    self.logger.warning(f"{dev.name}: Access API unavailable: {e}")
+                elif status == "auth":
+                    self.logger.error(f"{dev.name}: Access API auth failed: {detail}")
+                else:
+                    self.logger.warning(
+                        f"{dev.name}: Access API unavailable: {detail} - "
+                        f"will keep retrying in the background")
+                    self._schedule_service_retry(controller, "access", access_cfg)
             elif enable_access:
                 self.logger.warning(f"{dev.name}: Access enabled but no API key configured")
 
@@ -3427,11 +3429,407 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"{dev.name}: Connected")
 
         except Exception as e:
-            self.logger.error(f"{dev.name}: Connection error: {e}")
+            self._log_start_failure(dev, f"Connection error: {e}")
             if self.debug:
                 self.logger.error(traceback.format_exc())
             self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
             self._apply_device_states(dev, [{"key": "connected", "value": False}])
+            # Past config parsing but never registered: nothing for the poll loop
+            # to ever revisit, and any sockets this attempt already opened would
+            # keep running with no owner. Tear those down and retry in the
+            # background. (A config error - controller still None - isn't retried.)
+            if controller is not None and self.controllers.get(dev.id) is not controller:
+                for ws in controller.get("websockets", []):
+                    try:
+                        ws.stop()
+                    except Exception:
+                        pass
+                if dev.id not in self._pending_starts:
+                    self.logger.info(f"{dev.name}: will keep retrying in the background")
+                self._schedule_start_retry(dev)
+
+    # ------------------------------------------------------------------
+    # Optional-service connections, with background retry
+    #
+    # Protect and Access are optional parts of a controller. Before 3.12.24/25
+    # each was attempted exactly once at startup: if it wasn't answering at that
+    # moment (console still booting after a power cut, an app restarting, an
+    # update in progress) the plugin logged one warning and its devices stayed
+    # offline until someone reloaded the plugin. Each _connect_* helper below
+    # returns (status, detail):
+    #     "ok"          - connected
+    #     "auth"        - credentials rejected; retrying can't fix that
+    #     "unavailable" - not answering right now; worth retrying later
+    # ------------------------------------------------------------------
+
+    def _service_status(self, controller, service, error_text):
+        """Status text for a device whose service isn't connected: say we're
+        retrying while a background retry is pending, otherwise the real error."""
+        if (controller.get("retries") or {}).get(service):
+            return f"Waiting for {service.capitalize()} (retrying)"
+        return error_text
+
+    def _connect_access(self, name, controller_id, controller, address, port, api_key, verify_ssl):
+        """Bring up the Access Developer API and its notification socket."""
+        try:
+            access_api = UnifiAccessAPI(
+                address, port, api_key,
+                verify_ssl=verify_ssl, logger=self.logger, debug=self.debug,
+            )
+            access_api.test_connection()
+        except UnifiAuthError as e:
+            return ("auth", e)
+        except _TRANSIENT_ERRORS as e:
+            return ("unavailable", e)
+
+        try:
+            # Subscribe to door notifications.
+            ws = UnifiWebSocket(
+                host=address, port=port,
+                ws_path="/api/v1/developer/devices/notifications",
+                ssl_context=access_api.ssl_context,
+                on_message=lambda msg, cid=controller_id: self._on_access_ws(cid, msg),
+                logger=self.logger,
+                cookies=None,
+                bearer_token=api_key,
+                debug=self.debug,
+                label=f"{name}-access",
+            )
+            ws.start()
+        except Exception as e:
+            return ("unavailable", e)
+        controller["access_api"] = access_api
+        controller["websockets"].append(ws)
+        return ("ok", None)
+
+    def _start_protect_private_ws(self, name, controller_id, controller, protect_api, address, port):
+        """Optional fast-motion path: the private update channel, reusing the
+        session the bootstrap login already established. Entirely additive -
+        motion still works via the official events WS if this isn't available.
+        Returns True if it started."""
+        try:
+            private_ws = UnifiWebSocket(
+                host=address, port=port,
+                ws_path=UnifiProtectAPI.WS_PRIVATE_UPDATES,
+                ssl_context=protect_api.ssl_context,
+                on_message=lambda msg, cid=controller_id: self._on_protect_private_ws(cid, msg),
+                logger=self.logger,
+                cookies=protect_api.legacy_cookies,
+                binary_passthrough=True,
+                debug=self.debug,
+                label=f"{name}-protect-private",
+                on_auth_failure=protect_api._legacy_login,
+            )
+            private_ws.start()
+            controller["websockets"].append(private_ws)
+            controller["protect_private_ws"] = private_ws
+            self.logger.info(f"{name}: Protect fast motion path connected (private update channel)")
+            return True
+        except Exception as e:
+            self.logger.warning(f"{name}: Protect fast motion path unavailable "
+                                f"(falling back to official events for motion): {e}")
+            return False
+
+    def _connect_protect(self, name, controller_id, controller, address, port, api_key,
+                         legacy_user, legacy_pass, verify_ssl):
+        """Bring up the Protect Integration API, its devices/events sockets and
+        (if the legacy login worked) the fast-motion channel.
+        On "ok", detail is a summary like "(10 cameras, 0 sensors) + legacy bootstrap OK"."""
+        try:
+            protect_api = UnifiProtectAPI(
+                address, port, api_key,
+                username=legacy_user, password=legacy_pass,
+                verify_ssl=verify_ssl, logger=self.logger, debug=self.debug,
+            )
+            protect_api.test_connection()
+            protect_api.refresh_cache()
+        except UnifiAuthError as e:
+            return ("auth", e)
+        except _TRANSIENT_ERRORS as e:
+            return ("unavailable", e)
+
+        started = []
+        try:
+            # Subscribe to device updates and events streams
+            events_ws = None
+            for ws_path, handler, label in [
+                (UnifiProtectAPI.WS_DEVICES, self._on_protect_devices_ws, "protect-devices"),
+                (UnifiProtectAPI.WS_EVENTS,  self._on_protect_events_ws,  "protect-events"),
+            ]:
+                ws = UnifiWebSocket(
+                    host=address, port=port,
+                    ws_path=ws_path,
+                    ssl_context=protect_api.ssl_context,
+                    on_message=lambda msg, cid=controller_id, h=handler: h(cid, msg),
+                    logger=self.logger,
+                    cookies=None,
+                    api_key=api_key,
+                    debug=self.debug,
+                    label=f"{name}-{label}",
+                )
+                ws.start()
+                started.append(ws)
+                # Tracked explicitly (same pattern as protect_private_ws) so
+                # eventFeedLive can check this one specifically, not just "some
+                # socket for this controller is up" - the devices socket being
+                # fine says nothing about whether motion/audio events arrive.
+                if label == "protect-events":
+                    events_ws = ws
+        except Exception as e:
+            for ws in started:      # don't leave half a set of sockets running
+                try:
+                    ws.stop()
+                except Exception:
+                    pass
+            return ("unavailable", e)
+
+        controller["protect_api"] = protect_api
+        controller["websockets"].extend(started)
+        controller["protect_events_ws"] = events_ws
+        controller["protect_private_ws"] = None
+        if protect_api.legacy_logged_in:
+            self._start_protect_private_ws(name, controller_id, controller, protect_api, address, port)
+
+        legacy_note = ""
+        if legacy_user and legacy_pass:
+            legacy_note = (
+                " + legacy bootstrap OK" if protect_api.legacy_logged_in
+                else " (legacy bootstrap unavailable - monitoring-only fields will stay blank)"
+            )
+            if controller.get("protect_private_ws") is None:
+                # Credentials are configured but the legacy login didn't work
+                # this time (console still settling?) - try again in the
+                # background rather than going without the fast path for good.
+                self._schedule_service_retry(controller, "protect_private",
+                                             {"address": address, "port": port})
+        summary = (f"({len(protect_api.get_cameras())} cameras, "
+                   f"{len(protect_api.get_sensors())} sensors){legacy_note}")
+        return ("ok", summary)
+
+    def _connect_protect_private(self, name, controller_id, controller, address, port):
+        """Retry just the fast-motion channel once Protect itself is connected."""
+        protect_api = controller.get("protect_api")
+        if protect_api is None:
+            return ("unavailable", "Protect isn't connected yet")
+        if not protect_api.legacy_logged_in:
+            try:
+                protect_api._legacy_login()
+            except UnifiAuthError as e:
+                return ("auth", e)
+            except _TRANSIENT_ERRORS as e:
+                return ("unavailable", e)
+            try:
+                protect_api.refresh_cache()   # pick up the legacy bootstrap data now we can
+            except Exception:
+                pass
+        if controller.get("protect_private_ws") is None:
+            if not self._start_protect_private_ws(name, controller_id, controller, protect_api, address, port):
+                return ("unavailable", "private channel did not start")
+        return ("ok", None)
+
+    # --- generic background retry for those services -----------------------
+
+    _SERVICE_LABELS = {"access": "Access Developer API", "protect": "Protect",
+                       "protect_private": "Protect fast motion path"}
+
+    def _schedule_service_retry(self, controller, service, cfg):
+        controller.setdefault("retries", {})[service] = {
+            "cfg": cfg, "delay": RETRY_INITIAL_SEC, "next_at": time.time() + RETRY_INITIAL_SEC,
+            "attempts": 0, "running": False,
+        }
+
+    def _maybe_retry_services(self, controller_id, now):
+        """Called every poll tick. Runs any due retry on its own thread so a
+        slow or timing-out connection never stalls the poll loop."""
+        controller = self.controllers.get(controller_id)
+        retries = controller.get("retries") if controller else None
+        if not retries:
+            return
+        for service, retry in list(retries.items()):
+            if retry["running"] or now < retry["next_at"]:
+                continue
+            retry["running"] = True
+            threading.Thread(
+                target=self._service_retry_attempt, args=(controller_id, controller, service),
+                name=f"unifi-{service}-retry", daemon=True,
+            ).start()
+
+    def _service_retry_attempt(self, controller_id, controller, service):
+        retries = controller.get("retries") or {}
+        retry = retries.get(service)
+        if not retry:
+            return
+        cdev = controller.get("device")
+        name = cdev.name if cdev is not None else "UniFi"
+        label = self._SERVICE_LABELS.get(service, service)
+        try:
+            if service == "access":
+                status, detail = self._connect_access(name, controller_id, controller, **retry["cfg"])
+            elif service == "protect":
+                status, detail = self._connect_protect(name, controller_id, controller, **retry["cfg"])
+            else:
+                status, detail = self._connect_protect_private(name, controller_id, controller, **retry["cfg"])
+
+            # The controller may have been stopped or reloaded while we were
+            # connecting. Don't leave live sockets behind for one nobody owns.
+            if self.controllers.get(controller_id) is not controller:
+                if status == "ok":
+                    for ws in controller.get("websockets", []):
+                        try:
+                            ws.stop()
+                        except Exception:
+                            pass
+                return
+
+            if status == "ok":
+                retries.pop(service, None)
+                extra = f" {detail}" if (service == "protect" and detail) else ""
+                n = retry["attempts"] + 1
+                self.logger.info(
+                    f"{name}: {label} connected{extra} (it was unavailable at startup; "
+                    f"succeeded after {n} {'retry' if n == 1 else 'retries'})")
+                self._relink_service_devices(controller_id, service)
+            elif status == "auth":
+                retries.pop(service, None)
+                self.logger.error(
+                    f"{name}: {label} auth failed: {detail} - not retrying. "
+                    f"Check the credentials/API key, then reload the plugin.")
+            else:
+                retry["attempts"] += 1
+                retry["delay"] = min(retry["delay"] * 2, RETRY_MAX_SEC)
+                retry["next_at"] = time.time() + retry["delay"]
+                if self.debug:
+                    self.logger.debug(f"{name}: {label} still unavailable ({detail}); "
+                                      f"next retry in {retry['delay']}s")
+        except Exception as e:
+            # Never let an unexpected error kill the retry for good.
+            retry["attempts"] += 1
+            retry["delay"] = min(retry["delay"] * 2, RETRY_MAX_SEC)
+            retry["next_at"] = time.time() + retry["delay"]
+            self.logger.warning(f"{name}: {label} retry error: {e}")
+            if self.debug:
+                self.logger.debug(traceback.format_exc())
+        finally:
+            retry["running"] = False
+
+    def _relink_service_devices(self, controller_id, service):
+        """Devices that started before their service was reachable are sitting
+        at a waiting/error status - link them up now that it is."""
+        setups = {
+            "access": [("accessDoor", self._setup_door_link)],
+            "protect": [("protectCamera", self._setup_camera_link),
+                        ("protectSensor", self._setup_sensor_link),
+                        ("protectPackageCamera", self._setup_packagecam_link),
+                        ("alarmProfile", self._setup_alarmprofile_link)],
+        }.get(service)
+        if not setups:
+            return
+        devs = []
+        for dev in indigo.devices.iter("self"):
+            try:
+                if int(dev.pluginProps.get("controllerId", 0)) == controller_id:
+                    devs.append(dev)
+            except (ValueError, TypeError):
+                continue
+        # In the listed order, so a package camera links after its parent camera.
+        for type_id, setup in setups:
+            for dev in devs:
+                if dev.deviceTypeId != type_id:
+                    continue
+                try:
+                    setup(dev)
+                except Exception as e:
+                    self.logger.warning(f"{dev.name}: could not link after {service} connected: {e}")
+
+    # ------------------------------------------------------------------
+    # Whole-controller start retry
+    #
+    # A controller that fails to start is never put in self.controllers, and the
+    # poll loop only visits controllers in that dict - so a failed start used to
+    # be final. This covers the UNAS being unreachable when the plugin starts
+    # (rebooting, updating, Mac booted first after a power cut) and unexpected
+    # errors during the main controller's start.
+    # ------------------------------------------------------------------
+
+    def _start_lock_for(self, dev_id):
+        return self._start_locks.setdefault(dev_id, threading.Lock())
+
+    def _run_start(self, dev):
+        if dev.deviceTypeId == "unifiController":
+            self._start_controller(dev)
+        elif dev.deviceTypeId == "unifiDriveController":
+            self._start_drive_controller(dev)
+
+    def _schedule_start_retry(self, dev):
+        st = self._pending_starts.get(dev.id)
+        if st is None:
+            self._pending_starts[dev.id] = {
+                "delay": RETRY_INITIAL_SEC, "next_at": time.time() + RETRY_INITIAL_SEC,
+                "attempts": 0, "running": False, "again": True,
+            }
+        else:
+            st["again"] = True      # this (retry) attempt failed in a retryable way
+
+    def _log_start_failure(self, dev, message, level="error"):
+        """The first failure is logged normally; failures during background
+        retries go to debug only - the first message already said we'd keep
+        trying, and an outage shouldn't repeat itself in the log every 5 minutes."""
+        st = self._pending_starts.get(dev.id)
+        if st is not None and st["running"]:
+            if self.debug:
+                self.logger.debug(f"{dev.name}: {message}")
+        else:
+            getattr(self.logger, level)(f"{dev.name}: {message}")
+
+    def _maybe_retry_starts(self, now):
+        for dev_id, st in list(self._pending_starts.items()):
+            if st["running"] or now < st["next_at"]:
+                continue
+            st["running"] = True
+            threading.Thread(target=self._start_retry_attempt, args=(dev_id, st),
+                             name="unifi-start-retry", daemon=True).start()
+
+    def _start_retry_attempt(self, dev_id, st):
+        try:
+            try:
+                dev = indigo.devices[dev_id]
+            except Exception:                       # device was deleted
+                self._pending_starts.pop(dev_id, None)
+                return
+            if not dev.enabled or dev_id in self.controllers:
+                self._pending_starts.pop(dev_id, None)
+                return
+            with self._start_lock_for(dev_id):
+                if self._pending_starts.get(dev_id) is not st:
+                    return                           # stopped/restarted while we waited
+                st["again"] = False
+                self._run_start(dev)
+            if self._pending_starts.get(dev_id) is not st:
+                return
+            if dev_id in self.controllers:
+                self._pending_starts.pop(dev_id, None)
+                n = st["attempts"] + 1
+                self.logger.info(f"{dev.name}: connected in the background "
+                                 f"(it was unavailable at startup; succeeded after "
+                                 f"{n} {'retry' if n == 1 else 'retries'})")
+            elif st["again"]:
+                st["attempts"] += 1
+                st["delay"] = min(st["delay"] * 2, RETRY_MAX_SEC)
+                st["next_at"] = time.time() + st["delay"]
+            else:
+                # Failed in a way retrying can't fix (bad credentials, missing
+                # config). Already logged by the start function.
+                self._pending_starts.pop(dev_id, None)
+        except Exception as e:
+            if self._pending_starts.get(dev_id) is st:
+                st["attempts"] += 1
+                st["delay"] = min(st["delay"] * 2, RETRY_MAX_SEC)
+                st["next_at"] = time.time() + st["delay"]
+            self.logger.warning(f"Background start retry error (device {dev_id}): {e}")
+            if self.debug:
+                self.logger.debug(traceback.format_exc())
+        finally:
+            st["running"] = False
 
     def _stop_controller(self, controller_id):
         controller = self.controllers.get(controller_id)
@@ -3448,6 +3846,7 @@ class Plugin(indigo.PluginBase):
                 ssh.close()
             except Exception:
                 pass
+        controller.pop("retries", None)
         dev = controller["device"]
         try:
             self._apply_device_states(dev, [
@@ -3544,10 +3943,16 @@ class Plugin(indigo.PluginBase):
                 self._apply_device_states(dev, [{"key": "status", "value": "Error: Auth failed"}])
                 self._apply_device_states(dev, [{"key": "connected", "value": False}])
                 return
-            except UnifiAPIError as e:
-                self.logger.error(f"{dev.name}: UNAS unavailable: {e}")
+            except _TRANSIENT_ERRORS as e:
+                # UNAS rebooting/updating, or the Mac booted before it did. This
+                # used to be final: the controller was never registered, so
+                # nothing ever tried again until a manual reload.
+                self._log_start_failure(dev, f"UNAS unavailable: {e}")
                 self._apply_device_states(dev, [{"key": "status", "value": "Error: Unavailable"}])
                 self._apply_device_states(dev, [{"key": "connected", "value": False}])
+                if dev.id not in self._pending_starts:
+                    self.logger.info(f"{dev.name}: will keep retrying in the background")
+                self._schedule_start_retry(dev)
                 return
 
             self.controllers[dev.id] = controller
@@ -3598,7 +4003,7 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"{dev.name}: Connected")
 
         except Exception as e:
-            self.logger.error(f"{dev.name}: UNAS connection error: {e}")
+            self._log_start_failure(dev, f"UNAS connection error: {e}")
             if self.debug:
                 self.logger.error(traceback.format_exc())
             try:
@@ -3608,6 +4013,10 @@ class Plugin(indigo.PluginBase):
                 ])
             except Exception:
                 pass
+            if dev.id not in self.controllers:
+                if dev.id not in self._pending_starts:
+                    self.logger.info(f"{dev.name}: will keep retrying in the background")
+                self._schedule_start_retry(dev)
 
     # ------------------------------------------------------------------
     # Setup waiting devices (any device whose controller wasn't ready)
@@ -3676,7 +4085,8 @@ class Plugin(indigo.PluginBase):
             self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
+            self._apply_device_states(dev, [{"key": "status", "value":
+                self._service_status(controller, "protect", "Error: Protect not enabled")}])
             return
         if not camera_id:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing camera ID"}])
@@ -3702,7 +4112,8 @@ class Plugin(indigo.PluginBase):
             self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
+            self._apply_device_states(dev, [{"key": "status", "value":
+                self._service_status(controller, "protect", "Error: Protect not enabled")}])
             return
         if not sensor_id:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing sensor ID"}])
@@ -3767,7 +4178,8 @@ class Plugin(indigo.PluginBase):
             self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "access_api" not in controller:
-            self._apply_device_states(dev, [{"key": "status", "value": "Error: Access not enabled"}])
+            self._apply_device_states(dev, [{"key": "status", "value":
+                self._service_status(controller, "access", "Error: Access not enabled")}])
             return
         if not door_id:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing door ID"}])
@@ -4150,7 +4562,8 @@ class Plugin(indigo.PluginBase):
             self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
+            self._apply_device_states(dev, [{"key": "status", "value":
+                self._service_status(controller, "protect", "Error: Protect not enabled")}])
             return
         if not profile_id:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: No profile selected"}])
@@ -4249,7 +4662,8 @@ class Plugin(indigo.PluginBase):
             self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
             return
         if "protect_api" not in controller:
-            self._apply_device_states(dev, [{"key": "status", "value": "Error: Protect not enabled"}])
+            self._apply_device_states(dev, [{"key": "status", "value":
+                self._service_status(controller, "protect", "Error: Protect not enabled")}])
             return
         if not parent_dev_id:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: No parent camera selected"}])
@@ -4374,6 +4788,9 @@ class Plugin(indigo.PluginBase):
         while not self.stop_polling:
             try:
                 now = time.time()
+                # Controllers that failed to start aren't in self.controllers, so
+                # the loop below can never see them - retry those separately.
+                self._maybe_retry_starts(now)
                 for cid in list(self.controllers.keys()):
                     try:
                         self._poll_controller(cid, now)
@@ -4465,7 +4882,35 @@ class Plugin(indigo.PluginBase):
         if not cameras:
             return
         events_ws = controller.get("protect_events_ws")
-        is_live = bool(events_ws is not None and events_ws.connected)
+        connected = bool(events_ws is not None and events_ws.connected)
+        now = time.time()
+        if connected:
+            controller["event_feed_last_up"] = now
+        last_up = controller.get("event_feed_last_up")
+        # Protect closes these subscriptions deliberately every minute or two
+        # (see UnifiWebSocket._read_frames) and we're back within a second or
+        # two. That routine reconnect is not an outage: treating it as one made
+        # eventFeedLive flap, cleared motion/detection states mid-event, and (in
+        # 3.12.23-3.12.25) logged a warning every minute. Only call the feed down
+        # once it has been gone for longer than EVENT_FEED_GRACE_SEC.
+        is_live = connected or (last_up is not None and now - last_up < EVENT_FEED_GRACE_SEC)
+
+        # One line when the feed goes down for real and one when it recovers
+        # (not per camera, not per tick). Before 3.12.23 an outage was silent -
+        # the eventFeedLive state flipped but nothing was logged, so a dead feed
+        # looked like a quiet house until someone noticed rings not registering.
+        prev_seen = controller.get("event_feed_live_seen")
+        if prev_seen is not None and prev_seen != is_live:
+            cdev = controller.get("device")
+            cname = cdev.name if cdev is not None else "UniFi"
+            if is_live:
+                self.logger.info(f"{cname}: Protect event feed restored")
+            else:
+                self.logger.warning(
+                    f"{cname}: Protect event feed disconnected - doorbell rings, motion and "
+                    f"detections won't register until it reconnects (retrying automatically)"
+                )
+        controller["event_feed_live_seen"] = is_live
 
         live_driven_keys = [
             "motionDetected", "personDetected", "vehicleDetected", "packageDetected",
@@ -4493,6 +4938,10 @@ class Plugin(indigo.PluginBase):
         controller = self.controllers.get(controller_id)
         if not controller:
             return
+
+        # Protect/Access that weren't reachable at startup: retry in the background.
+        # Cheap when nothing is pending; any attempt runs on its own thread.
+        self._maybe_retry_services(controller_id, now)
 
         # Door auto-relock timers run every outer tick (5s) regardless of
         # the stats/sanity gating below - the relock window itself
