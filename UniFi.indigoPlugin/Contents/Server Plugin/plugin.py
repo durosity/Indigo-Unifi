@@ -2819,7 +2819,7 @@ class UnifiWebSocket:
         if " 101 " not in status_line and not status_line.endswith(" 101"):
             # 404 on a socket that has never connected: the endpoint doesn't
             # exist here, retrying won't change that - genuinely permanent.
-            if "404" in status_line and not self._ever_connected:
+            if " 404" in status_line and not self._ever_connected:
                 raise _PermanentWSFailure(status_line)
             # 502/503 (and a 404 after it HAS connected): UniFi OS's proxy
             # answers these while the app behind it (Protect, Network...) is
@@ -2828,7 +2828,7 @@ class UnifiWebSocket:
             # so one reconnect attempt that landed mid-restart killed the
             # socket for good and left motion/doorbell/detections dead until
             # the plugin was reloaded - with nothing in the log.
-            if "502" in status_line or "503" in status_line or "404" in status_line:
+            if " 502" in status_line or " 503" in status_line or " 404" in status_line:
                 raise UnifiAPIError(f"WebSocket service unavailable ({status_line}) - will retry")
             # 401/403: rejected credentials. For session-based (cookie) auth
             # this commonly just means the session expired - potentially
@@ -3002,8 +3002,9 @@ class UnifiWebSocket:
 
 class _PermanentWSFailure(Exception):
     """Raised internally when WebSocket should stop trying to reconnect
-    (handshake rejected with 404/502/503 - the endpoint genuinely isn't
-    there or the service is down; retrying won't fix either)."""
+    (handshake rejected with 404 - the endpoint genuinely isn't there;
+    retrying won't fix that). 502/503 are deliberately NOT permanent: they
+    mean the app behind the console's proxy is restarting."""
 
 
 class _WSAuthFailure(Exception):
@@ -5119,7 +5120,9 @@ class Plugin(indigo.PluginBase):
             "babyCryDetected", "speechDetected", "barkDetected", "burglarAlarmDetected",
             "carHornDetected", "glassBreakDetected",
         ]
-        for dev_id in cameras.values():
+        # list(): device links are added from Indigo's own thread while this
+        # runs on the polling thread.
+        for cam_id, dev_id in list(cameras.items()):
             if dev_id not in indigo.devices:
                 continue
             dev = indigo.devices[dev_id]
@@ -5134,6 +5137,9 @@ class Plugin(indigo.PluginBase):
                 # convention (3.11.1) - clear it the same way on a drop.
                 states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
             self._apply_device_states(dev, states)
+            # Same clear on a linked Package Camera, or it would keep
+            # showing "Detected" through the whole outage.
+            self._mirror_to_package_camera(controller_id, cam_id, states)
 
     def _poll_controller(self, controller_id, now):
         controller = self.controllers.get(controller_id)
@@ -5238,6 +5244,11 @@ class Plugin(indigo.PluginBase):
                 controller["protect_api"].refresh_cache()
                 for camera_id in list(controller["cameras"].keys()):
                     self._update_camera_states(controller_id, camera_id, refresh=False)
+                # Package Cameras copy their parent's states (status,
+                # isConnected, firmware, ...) - without this they were only
+                # copied once, when the device was linked.
+                for parent_dev_id in list(controller.get("package_cameras", {}).keys()):
+                    self._update_packagecam_states(controller_id, parent_dev_id)
                 for sensor_id in list(controller["sensors"].keys()):
                     self._update_sensor_states(controller_id, sensor_id, refresh=False)
             except Exception as e:
@@ -5726,11 +5737,38 @@ class Plugin(indigo.PluginBase):
                                 self._fire_trigger(trigger_id, dev)
 
             elif evt_type == "ring":
-                states.append({"key": "doorbellRinging", "value": True})
-                states.append({"key": "lastDoorbellRing", "value": now_str})
-                self._fire_trigger("doorbellRing", dev)
-                # Auto-clear after a few seconds
-                threading.Timer(5.0, lambda d=dev: self._clear_doorbell(d)).start()
+                # Protect sends more than one message for a single press
+                # (an add, then update(s) with the same event id), and a
+                # ring has no "end" for the active_events bookkeeping above
+                # to key off. Without this, one press could fire the
+                # doorbellRing trigger twice and move lastDoorbellRing
+                # twice - which HomeKit bridges watching that state
+                # announce as two separate rings. Remember the last few
+                # ring ids (bounded, so it can't grow forever) and act
+                # only on the first message for each.
+                seen_rings = controller.setdefault("handled_ring_ids", [])
+                if event_id and event_id in seen_rings:
+                    if self._debug:
+                        self.logger.debug(f"[Protect] ring update for an already-handled ring on {dev.name} - ignored")
+                else:
+                    if event_id:
+                        seen_rings.append(event_id)
+                        del seen_rings[:-50]
+                    states.append({"key": "doorbellRinging", "value": True})
+                    states.append({"key": "lastDoorbellRing", "value": now_str})
+                    self._fire_trigger("doorbellRing", dev)
+                    # Auto-clear after a few seconds. A second press inside
+                    # the window restarts the timer rather than letting the
+                    # first press's timer clear the second one early.
+                    timers = controller.setdefault("doorbell_clear_timers", {})
+                    old_timer = timers.pop(cam_id, None)
+                    if old_timer is not None:
+                        old_timer.cancel()
+                    timer = threading.Timer(
+                        5.0, self._clear_doorbell, args=(dev.id, controller_id, cam_id))
+                    timer.daemon = True
+                    timers[cam_id] = timer
+                    timer.start()
 
             self._apply_device_states(dev, states)
             self._mirror_event_states_to_package_camera(controller_id, cam_id, dev)
@@ -5751,13 +5789,32 @@ class Plugin(indigo.PluginBase):
                 "sirenDetected", "babyCryDetected", "speechDetected", "barkDetected",
                 "burglarAlarmDetected", "carHornDetected", "glassBreakDetected",
                 "doorbellRinging", "lastDoorbellRing"]
+        # Since 3.12.22 the handler writes through _apply_device_states, which
+        # updates a fresh copy of the device, not this one - so re-read it, or
+        # the package camera gets the values from before this event.
+        try:
+            dev = indigo.devices[dev.id]
+        except KeyError:
+            return
         states = [{"key": k, "value": dev.states[k]} for k in keys if k in dev.states]
         if states:
             self._mirror_to_package_camera(controller_id, cam_id, states)
 
-    def _clear_doorbell(self, dev):
+    def _clear_doorbell(self, dev_id, controller_id=None, cam_id=None):
         try:
-            self._apply_device_states(dev, [{"key": "doorbellRinging", "value": False}])
+            # Fresh lookup by id, and _apply_device_states diffs against the
+            # server's current copy (3.12.23), so a snapshot taken before the
+            # ring can't make this clear look like a no-op.
+            if dev_id in indigo.devices:
+                self._apply_device_states(indigo.devices[dev_id],
+                                          [{"key": "doorbellRinging", "value": False}])
+            # Mirror the clear to a linked Package Camera - the ring itself
+            # is mirrored by _mirror_event_states_to_package_camera, but
+            # this runs later, on a timer, so it has to mirror on its own
+            # or the package camera's doorbellRinging stays True forever.
+            if controller_id is not None and cam_id:
+                self._mirror_to_package_camera(
+                    controller_id, cam_id, [{"key": "doorbellRinging", "value": False}])
         except Exception:
             pass
 
@@ -9215,7 +9272,7 @@ class Plugin(indigo.PluginBase):
             self.logger.error(f"rebootCamera error: {e}")
 
     def actionTakeSnapshot(self, action):
-        """Fetch a snapshot via the integration API and optionally save to disk."""
+        """Fetch a snapshot via the integration API and save it to the given path."""
         try:
             dev = indigo.devices[action.deviceId]
             cid, cam_id, api = self._get_camera_api(dev)
@@ -9276,7 +9333,8 @@ class Plugin(indigo.PluginBase):
                     states.append({"key": state_key, "value": existing.get(quality) or ""})
             if states:
                 self._apply_device_states(dev, states)
-            self.logger.info(f"{dev.name}: RTSP streaming active for: {', '.join(wanted)}")
+            if wanted:
+                self.logger.info(f"{dev.name}: RTSP streaming active for: {', '.join(wanted)}")
 
             # Mirror to a linked Package Camera device, if one exists -
             # same underlying camera object, so it should show the same
