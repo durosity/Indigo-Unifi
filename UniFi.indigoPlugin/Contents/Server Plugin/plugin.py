@@ -56,6 +56,9 @@ ACCESS_METHODS = {
     "FACE": "Face", "MOBILE_TAP": "Mobile", "MOBILE": "Mobile", "TOUCH_PASS": "Touch Pass",
     "QR_CODE": "QR code", "BUTTON": "Exit button", "WAVE": "Wave",
 }
+GATE_PULSE_SEC               = 5     # gate use: relock this long after a pulse
+GATE_TRAVEL_DEFAULT_SEC      = 20    # gate use: default full open/close time
+GATE_OBSTRUCTED_HOLD_SEC     = 30    # gate use: how long a failed move shows obstructed
 POLL_STALL_SEC               = 300   # polling thread silent this long = stuck; restart it
 
 # WebSocket reconnect backoff
@@ -3269,7 +3272,15 @@ class Plugin(indigo.PluginBase):
             current = indigo.devices[dev.id]
         except Exception:
             current = dev
-        changed = [s for s in states if current.states.get(s.get("key")) != s.get("value")]
+        # An entry that sets display text is also kept when only that text
+        # changed: a gate's onOffState stays True through opening -> open ->
+        # closing, and only its uiValue says which (3.14.5 merge). If the
+        # server's states have no "<key>.ui" entry this keeps the write,
+        # which costs a write rather than losing the text.
+        changed = [s for s in states
+                   if current.states.get(s.get("key")) != s.get("value")
+                   or ("uiValue" in s
+                       and current.states.get(f"{s.get('key')}.ui") != s.get("uiValue"))]
         if not changed:
             return
         try:
@@ -4372,14 +4383,20 @@ class Plugin(indigo.PluginBase):
         # pluginProps. One-time fix-up, same idea as stateListOrDisplayStateIdChanged()
         # for states - existing devices don't retroactively pick up new
         # plugin-side props just because Devices.xml/creation code changed.
-        if not dev.pluginProps.get("IsLockSubType"):
+        #
+        # Gate use (3.13.0) is the exception: on/off there means open/closed,
+        # so it must not be a lock - Indigo would show Lock/Unlock buttons
+        # and lock icons, and send Lock/Unlock instead of Turn On/Off.
+        want_lock = not self._is_gate(dev)
+        if bool(dev.pluginProps.get("IsLockSubType", False)) != want_lock:
             try:
                 new_props = dev.pluginProps
-                new_props["IsLockSubType"] = True
+                new_props["IsLockSubType"] = want_lock
                 dev.replacePluginPropsOnServer(new_props)
             except Exception as e:
                 if self._debug:
                     self.logger.debug(f"{dev.name}: failed to set IsLockSubType: {e}")
+        controller.setdefault("gates", {}).pop(door_id, None)   # mode may have changed
 
         controller["doors"][door_id] = dev.id
         self._update_door_states(cid, door_id)
@@ -5033,6 +5050,22 @@ class Plugin(indigo.PluginBase):
                 del pending[door_id]
                 continue
             dev = indigo.devices[dev_id]
+
+            if info.get("gate"):
+                # Gate pulse: relock once the pulse time is up, whatever the
+                # position (the gate keeps moving on its own). Skipped if the
+                # hub has already relocked by itself.
+                if now - info.get("unlocked_at", now) >= GATE_PULSE_SEC:
+                    del pending[door_id]
+                    if not dev.states.get("isLocked", True):
+                        try:
+                            api.set_door_lock_rule(door_id, "lock_now")
+                            self._update_door_states(controller_id, door_id)
+                        except Exception as e:
+                            self.logger.error(f"{dev.name}: Relock after pulse failed: {e}")
+                continue
+
+            # Access reports a closed door as "close"; "closed" kept too.
             door_state = dev.states.get("doorState", "none")
             # Access reports a closed door as "close" ("closed" kept too). Comparing
             # against "closed" alone meant a door that had been opened and shut was
@@ -5155,6 +5188,8 @@ class Plugin(indigo.PluginBase):
         # (DOOR_RELOCK_TIMEOUT_SEC) is much shorter than either interval.
         if controller.get("door_relock_pending"):
             self._check_door_relocks(controller_id, now)
+        if controller.get("gates"):
+            self._poll_gates(controller_id)
 
         # Same "every tick, not gated" treatment as the door relock check
         # above - an event feed outage needs to be reflected immediately,
@@ -5232,10 +5267,13 @@ class Plugin(indigo.PluginBase):
 
         # Access: doors were only ever re-read on a WebSocket event naming
         # them or after a command from here, so a door position change the
-        # WebSocket didn't report stayed wrong indefinitely.
+        # WebSocket didn't report stayed wrong indefinitely. Gates are
+        # polled every tick instead (_poll_gates).
         if "access_api" in controller:
+            gates = controller.get("gates", {})
             for door_id in list(controller.get("doors", {})):
-                self._update_door_states(controller_id, door_id)
+                if door_id not in gates:
+                    self._update_door_states(controller_id, door_id)
 
         # Protect: cameras have a lot of stats (recording/bitrate/voltage). WebSocket
         # handles motion/smart events; this just keeps the slow stats fresh.
@@ -6895,12 +6933,209 @@ class Plugin(indigo.PluginBase):
     # State updates - Doors (Access)
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Gate / garage door use of an Access door (doorUse = gate)
+    # ------------------------------------------------------------------
+    # A Door Hub wired to a gate or garage door opener: the relay is pulsed
+    # (a momentary unlock) to open or close it, and the door position sensor
+    # (DPS) input says where it is. Access only reports the DPS as open or
+    # closed, so the in-between states are worked out here from what was
+    # asked for and the configured travel time, in HomeKit's terms:
+    #   open / closed     - DPS position, no move in progress
+    #   opening / closing - a move is in progress (asked for here, or the
+    #                       DPS just left "closed", i.e. opened locally)
+    #   stopped           - a move didn't finish within the travel time;
+    #                       shown, with "obstructed", for
+    #                       GATE_OBSTRUCTED_HOLD_SEC, then back to the DPS
+    #                       position. It has to clear by itself: HomeKit
+    #                       keeps showing an obstructed gate until it does,
+    #                       and a gate that failed to move may not move
+    #                       again on its own to clear it.
+    # doorState carries these words, which HomeKitLink Siri's Garage Door
+    # reads ahead of onOffState, together with "obstructed".
+
+    @staticmethod
+    def _is_gate(dev):
+        return dev.pluginProps.get("doorUse", "door") == "gate"
+
+    @staticmethod
+    def _gate_travel_sec(dev):
+        try:
+            return max(1.0, float(dev.pluginProps.get("gateTravelSec") or GATE_TRAVEL_DEFAULT_SEC))
+        except (TypeError, ValueError):
+            return float(GATE_TRAVEL_DEFAULT_SEC)
+
+    @staticmethod
+    def _dps_position(raw):
+        """Access's door_position_status ("open" / "close") as "open" /
+        "closed", or None when the door has no position sensor."""
+        raw = str(raw or "").strip().lower()
+        if raw == "open":
+            return "open"
+        if raw in ("close", "closed"):
+            return "closed"
+        return None
+
+    def _gate_state(self, controller, door_id, dev, raw_position, now=None):
+        """(doorState, obstructed) for a gate, updating its move tracking."""
+        now = time.time() if now is None else now
+        gate = controller.setdefault("gates", {}).setdefault(door_id, {})
+        pos = self._dps_position(raw_position)
+        if pos is None:
+            # No DPS wired: nothing says where the gate is, so assume each
+            # move finishes after the travel time, and that it starts closed.
+            move = gate.get("move")
+            if move:
+                if now - move["since"] < self._gate_travel_sec(dev):
+                    return ("opening" if move["target"] == "open" else "closing"), False
+                gate["assumed"] = move["target"]
+                del gate["move"]
+            return gate.get("assumed", "closed"), False
+        prev = gate.get("position")
+        gate["position"] = pos
+        if prev is not None and pos != prev:
+            gate.pop("stopped", None)            # it moved: no longer stuck
+            if prev == "closed" and pos == "open" and "move" not in gate:
+                gate["move"] = {"target": "open", "since": now}   # opened locally
+            elif "move" in gate:
+                gate["move"]["sensor_changed"] = True
+
+        move = gate.get("move")
+        if move:
+            # Why a move timed out: if Access's position never changed at
+            # all, the gate may well have moved without Access seeing it
+            # (e.g. a reed magnet fallen off), so say so.
+            stuck_hint = "" if move.get("sensor_changed") else (
+                f" Access's door position didn't change at all during the move"
+                f" (still '{raw_position}'): if the gate did move, Access isn't"
+                f" seeing its door position sensor - check the sensor and magnet.")
+            elapsed = now - move["since"]
+            travel = self._gate_travel_sec(dev)
+            if move["target"] == "open":
+                # The DPS is a closed-position contact on most gates: it
+                # says "open" as soon as the gate starts moving, so it only
+                # counts as fully open once the travel time has passed.
+                if pos == "open" and elapsed >= travel:
+                    del gate["move"]
+                elif pos == "closed" and move.get("sensor_changed"):
+                    del gate["move"]             # it opened and has already shut again
+                elif pos == "open" or elapsed < travel:
+                    return "opening", False
+                else:
+                    del gate["move"]
+                    gate["stopped"] = now
+                    self.logger.warning(f"{dev.name}: asked to open but still closed after {travel:g}s - obstructed?{stuck_hint}")
+            else:
+                if pos == "closed":
+                    del gate["move"]
+                elif elapsed < travel:
+                    return "closing", False
+                else:
+                    del gate["move"]
+                    gate["stopped"] = now
+                    self.logger.warning(f"{dev.name}: asked to close but still open after {travel:g}s - obstructed?{stuck_hint}")
+        stopped_at = gate.get("stopped")
+        if stopped_at is not None:
+            if now - stopped_at < GATE_OBSTRUCTED_HOLD_SEC:
+                # Access has no obstruction sensor: a timed-out move is only
+                # reported as an obstruction if asked to (gateReportObstructed),
+                # otherwise HomeKit raises obstruction alerts on a guess.
+                return "stopped", bool(dev.pluginProps.get("gateReportObstructed", False))
+            del gate["stopped"]
+            self.logger.info(f"{dev.name}: obstruction cleared - {pos}")
+        return pos, False
+
+    def _gate_command(self, dev, controller, cid, door_id, open_it):
+        """Open (True) or close (False) a gate by pulsing its relay."""
+        with self._door_lock(door_id):
+            self._gate_command_locked(dev, controller, cid, door_id, open_it)
+
+    def _gate_command_locked(self, dev, controller, cid, door_id, open_it):
+        api = controller["access_api"]
+        gate = controller.setdefault("gates", {}).setdefault(door_id, {})
+        state = dev.states.get("doorState", "")
+        want = "open" if open_it else "closed"
+        if state in (want, "opening" if open_it else "closing"):
+            gate.pop("queued", None)             # changed its mind back
+            self.logger.info(f"{dev.name}: already {state}")
+            return
+        if state in ("opening", "closing"):
+            # Moving the other way. On most gate controllers a pulse mid-move
+            # stops the gate rather than reversing it, so wait for this move
+            # to finish and then send the command (see _gate_run_queued).
+            gate["queued"] = want
+            self.logger.info(f"{dev.name}: {state} - will {'open' if open_it else 'close'} "
+                             f"once it has finished (a pulse now would stop it)")
+            return
+        if not open_it and dev.pluginProps.get("gateCloseAction", "pulse") == "none":
+            self.logger.info(f"{dev.name}: not pulsing to close - set to close by itself")
+            return
+        api.unlock_door(door_id)
+        # Always relocked shortly after (see _check_door_relocks): a relay
+        # held unlocked can hold some gate controllers open.
+        controller.setdefault("door_relock_pending", {})[door_id] = {
+            "unlocked_at": time.time(), "opened": False, "gate": True,
+        }
+        gate.pop("queued", None)
+        gate.pop("stopped", None)                # a new move clears an obstruction
+        gate["move"] = {"target": want, "since": time.time()}
+        self.logger.info(f"{dev.name}: {'Opening' if open_it else 'Closing'} (relay pulsed)")
+        self._update_door_states(cid, door_id)
+
+    def _gate_run_queued(self, controller, controller_id, door_id, dev_id, gate_state):
+        """Send a command that arrived while the gate was moving the other
+        way, once that move has finished. Called with the door lock held."""
+        gate = controller.get("gates", {}).get(door_id) or {}
+        queued = gate.get("queued")
+        if not queued or gate_state in ("opening", "closing"):
+            return
+        del gate["queued"]
+        if gate_state == queued:
+            return
+        dev = indigo.devices[dev_id]
+        if gate_state == "stopped":
+            self.logger.warning(f"{dev.name}: didn't finish its move - "
+                                f"not sending the waiting {'open' if queued == 'open' else 'close'}")
+            return
+        self._gate_command_locked(dev, controller, controller_id, door_id, queued == "open")
+
+    def _poll_gates(self, controller_id):
+        """Re-read every gate each tick (5s). A gate mostly moves on its own
+        (auto-close, remotes, keypads), and the Access WebSocket can't be
+        relied on to say so, so its position is polled rather than left
+        until the next command. Also turns opening/closing into
+        open/closed/stopped once the travel time is up."""
+        controller = self.controllers.get(controller_id)
+        if not controller:
+            return
+        for door_id in list(controller.get("gates", {})):
+            self._update_door_states(controller_id, door_id)
+
+    def _door_lock(self, door_id):
+        """Per-door lock. A door is updated from four threads (commands on
+        MainThread, the 5 s poll, the Access WebSocket, the relock check):
+        holding this across get_door -> compute -> write makes each update
+        one step, so a slow read can't land after a newer one and write a
+        stale position (which on a gate looked like a local open, then a
+        false stopped / obstructed). Re-entrant: a command holds it and
+        then calls _update_door_states."""
+        locks = self.__dict__.setdefault("_door_locks", {})
+        lock = locks.get(door_id)
+        if lock is None:
+            lock = locks.setdefault(door_id, threading.RLock())   # atomic under the GIL
+        return lock
+
     def _update_door_states(self, controller_id, door_id):
+        with self._door_lock(door_id):
+            self._update_door_states_locked(controller_id, door_id)
+
+    def _update_door_states_locked(self, controller_id, door_id):
         controller = self.controllers.get(controller_id)
         if not controller or "access_api" not in controller:
             return
         try:
             door = controller["access_api"].get_door(door_id)
+            read_at = time.time()
             dev_id = controller["doors"].get(door_id)
             if not dev_id or dev_id not in indigo.devices:
                 return
@@ -6937,7 +7172,27 @@ class Plugin(indigo.PluginBase):
                  "uiValue": "Locked" if is_locked else "Unlocked"},
             ]
             position = door.get("door_position_status")
-            if position:
+            if self._is_gate(dev):
+                # Gate use: replaces onOffState (on = not closed), status
+                # and doorState with the gate's position - see _gate_state.
+                gate_state, obstructed = self._gate_state(controller, door_id, dev, position)
+                if self._debug and (gate_state != dev.states.get("doorState")
+                                   or obstructed != dev.states.get("obstructed")):
+                    self.logger.debug(
+                        f"{dev.name}: gate {dev.states.get('doorState')!r} -> {gate_state!r} "
+                        f"(Access door_position_status={position!r}, "
+                        f"relay={door.get('door_lock_relay_status')!r}, obstructed={obstructed}; "
+                        f"read {time.strftime('%H:%M:%S', time.localtime(read_at))}"
+                        f".{int(read_at * 1000) % 1000:03d} on {threading.current_thread().name})")
+                states = [st for st in states if st["key"] not in ("status", "onOffState")]
+                states += [
+                    {"key": "status",     "value": gate_state},
+                    {"key": "doorState",  "value": gate_state},
+                    {"key": "obstructed", "value": obstructed},
+                    {"key": "onOffState", "value": gate_state != "closed",
+                     "uiValue": gate_state.capitalize()},
+                ]
+            elif position:
                 states.append({"key": "doorState", "value": position})
 
             try:
@@ -6945,6 +7200,9 @@ class Plugin(indigo.PluginBase):
             except Exception as e:
                 if self._debug:
                     self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
+
+            if self._is_gate(dev):
+                self._gate_run_queued(controller, controller_id, door_id, dev_id, gate_state)
 
             # Fire triggers
             if is_locked != prev_locked:
@@ -7824,6 +8082,15 @@ class Plugin(indigo.PluginBase):
         # Refuse to save a device whose required menu is still on the
         # "(none found ...)" placeholder - otherwise its id would be stored and
         # used as if it were a real UniFi object id.
+        if typeId == "accessDoor" and valuesDict.get("doorUse") == "gate":
+            try:
+                ok = 1 <= float(valuesDict.get("gateTravelSec") or GATE_TRAVEL_DEFAULT_SEC) <= 600
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                errors = indigo.Dict()
+                errors["gateTravelSec"] = "Enter the time a full open or close takes, 1-600 seconds."
+                return (False, valuesDict, errors)
         required = self._PICK_REQUIRED.get(typeId)
         if required:
             field_id, label = required
@@ -10410,6 +10677,10 @@ class Plugin(indigo.PluginBase):
                 if not api:
                     return
                 door_id = dev.pluginProps.get("doorId", "")
+                if self._is_gate(dev):
+                    # Gate use: on = open, off = closed.
+                    self._gate_command(dev, controller, cid, door_id, bool(target))
+                    return
                 # target matches onOffState's convention (True=Locked,
                 # False=Unlocked, see 3.11.8).
                 if target:
