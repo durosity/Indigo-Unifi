@@ -197,6 +197,52 @@ _TRANSIENT_ERRORS = (UnifiAPIError, UnifiNotFoundError, OSError, http.client.HTT
 
 
 # ============================================================================
+# Read-only mode
+# ----------------------------------------------------------------------------
+# Plugin-level setting (PluginConfig "readOnlyMode"). When on, the plugin
+# never changes the UniFi NETWORK application: both Network request helpers
+# refuse any HTTP method other than GET/HEAD/OPTIONS (firewall, routes, port
+# forwards, WLANs, PoE/port/device control, client forget...). Enforced at
+# those two choke points rather than action by action, so a Network write
+# path added later is covered automatically.
+#
+# Protect, Access and Drive are deliberately NOT restricted: those are
+# devices people operate day to day (unlocking a door, enabling a camera's
+# RTSP stream, rebooting a camera, waking the UNAS), not network settings.
+#
+# Logins (POST /api/auth/login) are not writes and go through their own
+# helpers, which this deliberately does not touch; neither are WebSockets.
+#
+# UnifiReadOnlyError is intentionally NOT a UnifiAPIError subclass, so a
+# blocked write is never mistaken for one that was sent and failed.
+# ============================================================================
+
+_READ_ONLY = {"enabled": False}
+_READ_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+
+class UnifiReadOnlyError(Exception):
+    """Raised instead of sending a write while read-only mode is on."""
+
+
+def set_read_only(enabled):
+    _READ_ONLY["enabled"] = bool(enabled)
+
+
+def is_read_only():
+    return _READ_ONLY["enabled"]
+
+
+def _check_writable(method, what):
+    """Raise UnifiReadOnlyError if read-only mode is on and this is a write."""
+    if _READ_ONLY["enabled"] and str(method).upper() not in _READ_SAFE_METHODS:
+        # Strip any query string - it can carry ids/tokens, and the path
+        # alone says what was blocked.
+        target = str(what).split("?", 1)[0]
+        raise UnifiReadOnlyError(f"Read-only mode is on - not sending {method} {target}")
+
+
+# ============================================================================
 # Drive payload parsing helpers
 # ----------------------------------------------------------------------------
 # UNAS storage payloads have a lot of field-name variation across firmware
@@ -701,6 +747,7 @@ class UnifiNetworkAPI:
 
     def _integration_request(self, method, path, data=None, timeout=DEFAULT_HTTP_TIMEOUT_SEC):
         """Make a request to the official Integration API using the X-API-KEY."""
+        _check_writable(method, path)
         if not self.api_key:
             raise UnifiAuthError("Network Integration API key is not configured")
 
@@ -789,6 +836,7 @@ class UnifiNetworkAPI:
 
     def _legacy_request(self, method, path, data=None, timeout=DEFAULT_HTTP_TIMEOUT_SEC, _retry=True):
         """Make a request to the legacy cookie API. Logs in lazily."""
+        _check_writable(method, path)
         if not self.legacy_logged_in:
             self._legacy_login()
 
@@ -3032,6 +3080,7 @@ class Plugin(indigo.PluginBase):
         super(Plugin, self).__init__(pluginId, pluginDisplayName, pluginVersion, pluginPrefs)
         self._debug             = False   # not Indigo's self.debug - see _set_debug
         self._setup_logging(pluginPrefs)
+        set_read_only(pluginPrefs.get("readOnlyMode", False))
 
         # Per-controller state. See controllers dict structure below.
         self.controllers       = {}
@@ -3172,6 +3221,8 @@ class Plugin(indigo.PluginBase):
         if file_level <= logging.DEBUG or event_level <= logging.DEBUG:
             self.logger.info(f"Debug logging: Event Log {logging.getLevelName(event_level)}, "
                              f"file {logging.getLevelName(file_level)}")
+        if is_read_only():
+            self.logger.info("Read-only mode is ON - UniFi Network settings will not be changed (Protect, Access and Drive control still works)")
         self.stop_polling   = False
         self._start_polling_thread()
 
@@ -3223,6 +3274,10 @@ class Plugin(indigo.PluginBase):
         event_level, file_level = self._setup_logging(valuesDict)
         self.logger.info(f"Logging: Event Log {logging.getLevelName(event_level)}, "
                          f"file {logging.getLevelName(file_level)}")
+        was_read_only = is_read_only()
+        set_read_only(valuesDict.get("readOnlyMode", False))
+        if is_read_only() != was_read_only:
+            self.logger.info(f"Read-only mode: {'ON - no changes will be sent to UniFi Network' if is_read_only() else 'off'}")
         return True
 
     # ------------------------------------------------------------------
@@ -11090,6 +11145,11 @@ class Plugin(indigo.PluginBase):
         skip_metadata = bool(props.get("purgeSkipMetadata", True))
         skip_indigo   = bool(props.get("purgeSkipIndigoDevice", True))
         dry_run       = bool(props.get("purgeDryRun", False))
+        if is_read_only() and not dry_run:
+            # Forgetting clients changes UniFi - run as a dry run instead,
+            # so the user still sees what would have been purged.
+            self.logger.warning("Client purge: read-only mode is on - running as a dry run (nothing will be forgotten)")
+            dry_run = True
         min_age_sec   = min_age_hours * 3600.0
 
         # Build map of MAC -> Indigo device id for existing client devices,
