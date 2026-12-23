@@ -126,7 +126,7 @@ class _Trigger:
 
 def _fire(env, triggers, device_id=11):
     p, fake = env
-    p.debug = False
+    p._debug = False
     ran = []
     fake.triggers = types.SimpleNamespace(iter=lambda f: list(triggers))
     fake.trigger = types.SimpleNamespace(execute=lambda t: ran.append(t))

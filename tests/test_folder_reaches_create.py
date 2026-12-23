@@ -37,7 +37,7 @@ def test_chosen_folder_reaches_device_create(env, method, vd_extra, device_type)
     fake.devices.add(FakeDevice(CTRL))
     fake.devices.add(FakeDevice(300, name="Switch", props={"deviceMac": "aa"},
                                 type_id="networkDevice"))
-    p.debug = False
+    p._debug = False
     p.controllers = {CTRL: {"protect_api": _Protect(), "access_api": _Access(),
                             "network_api": _Network()}}
     vd = {"controllerId": str(CTRL), "createFolderId": "7", "createResult": ""}

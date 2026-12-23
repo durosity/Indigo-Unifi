@@ -72,7 +72,7 @@ def test_network_error_is_unavailable_not_no_protect():
 
 def test_connect_protect_reports_no_protect_as_unavailable_with_the_typed_error(env):
     p, _ = env
-    p.debug = False
+    p._debug = False
     orig = plugin.UnifiProtectAPI.test_connection
     plugin.UnifiProtectAPI.test_connection = lambda self: (_ for _ in ()).throw(
         plugin.UnifiNoProtectError("x"))
@@ -92,7 +92,7 @@ def test_no_protect_text_wording():
 
 def _test_connection(env, enable_protect):
     p, _ = env
-    p.debug = False
+    p._debug = False
     orig = plugin.UnifiProtectAPI.test_connection
     orig_net = plugin.UnifiNetworkAPI.test_integration
     plugin.UnifiNetworkAPI.test_integration = lambda self: None  # no real network
