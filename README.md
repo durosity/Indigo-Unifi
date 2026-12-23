@@ -212,14 +212,57 @@ Discovery actions:
 - Create unknown clients (guests etc.)
 - Remove missing clients (cleanup)
 
+### RTSP streams
+
+Protect only serves an RTSPS stream for a camera once it has been switched on. The **Enable
+RTSP Streaming** and **Disable RTSP Streaming** actions do that (high / medium / low, and the
+package camera where there is one). The camera's `rtspUrlHigh` / `rtspUrlMedium` / `rtspUrlLow` /
+`rtspUrlPackage` states then mirror whichever streams exist. The plugin reads them from Protect
+by itself - when it starts and every 15 minutes - so streams that are already enabled show up
+without running the action again, and the states recover if they are ever reset. That read never
+creates or deletes a stream.
+
+### Access doors
+
+A UniFi Access Door device has `isLocked`, `doorState` and the other basics, plus states that
+come from the Access WebSocket and so fill in on the first event after the plugin starts:
+`lastAccessUser`, `lastAccessTime`, `lastAccessMethod` (Remote / NFC / PIN / Face / Mobile ...),
+`lastDeniedUser`, `lastDeniedTime`, `hubOnline`, `emergency` (none / lockdown / evacuation),
+`positionSensorConnected`, `deviceType` and `firmwareVersion`.
+
+A Door Hub wired to a **gate or garage-door opener** can be set to *Gate / garage door* with the
+device's **Used for** setting: Turn On opens and Turn Off closes by pulsing the relay, and
+`doorState` becomes open / closed / opening / closing / stopped, worked out from the door position
+sensor and a travel time you set. The default, *Door lock*, is the ordinary behaviour.
+
+### Read-only mode
+
+Tick **Read-only mode** in the plugin config (off by default) if you only want the plugin as a
+data source: it then never changes your UniFi Network application (firewall policies, traffic
+routes, port forwards, WLANs, PoE/port and device control, client purge). Protect, Access and
+Drive keep working as normal - door unlocks, camera controls, RTSP streams and UNAS fan control.
+
 ---
 
 ## Logging
 
-Enable **Show debug info** in the plugin config to see verbose API and
-WebSocket logging. Debug logs include API request paths, WebSocket reconnect
-attempts, state-change-trigger firing, and per-device update timing. Default
-logging is concise — connection status, errors, and major events only.
+The plugin config (Plugins > UniFi > Configure) has two independent levels:
+
+- **Event Log level** - what appears in Indigo's Event Log. Default: Informational
+  (connection status, errors and major events only).
+- **Log file level** - what is written to
+  `Logs/com.durosity.indigoplugin.unifi/plugin.log` in Indigo's folder (Indigo keeps
+  several days). Each line carries the time to the millisecond, level, thread and
+  function.
+
+Set the **log file** to *Debugging* to keep a detailed record to look back at after
+a problem - API request paths, WebSocket reconnect attempts, trigger firing, and a
+"Polling alive" marker every 10 minutes - while the Event Log stays quiet. Set the
+Event Log to *Debugging* too to see it live. A "Show debug info" setting from an
+older version carries over as Event Log level Debugging.
+
+If polling ever stops (for instance a hung SSH command to the UNAS), a watchdog
+logs an error showing where it is stuck and starts a fresh polling thread.
 
 ---
 

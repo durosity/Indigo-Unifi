@@ -8,16 +8,34 @@ import types
 
 import pytest
 
+from pathlib import Path
+
 import conftest  # noqa: F401  (installs the fake indigo before plugin import)
 import plugin
 
 DOOR = "2508117f-eacf-416e-b4ad-ed5266c033de"
 
 
+def _declared_states(device_type):
+    """Like Indigo, a device starts with EVERY state its type declares in Devices.xml
+    (plus onOffState for a relay type) - it can't grow a key by being written to. The plugin
+    skips writes to keys Indigo says are undefined, so a fake that starts nearly empty would
+    quietly drop them."""
+    import xml.etree.ElementTree as ET
+    xml = (Path(__file__).parent.parent / "UniFi.indigoPlugin" / "Contents" / "Server Plugin" / "Devices.xml")
+    for d in ET.parse(xml).getroot().findall("Device"):
+        if d.get("id") == device_type:
+            states = {st.get("id"): "" for st in d.find("States")}
+            states.update({"onOffState": False, "onOffState.ui": ""})
+            return states
+    raise KeyError(device_type)
+
+
 class Dev:
     def __init__(self, props, dev_id=7):
         self.id, self.name, self.deviceTypeId, self.pluginProps = dev_id, "Gate", "accessDoor", props
-        self.states = {"isLocked": True, "doorState": ""}
+        self.states = _declared_states("accessDoor")
+        self.states.update({"isLocked": True, "doorState": "", "obstructed": False})
 
     def updateStatesOnServer(self, changes):
         for c in changes:

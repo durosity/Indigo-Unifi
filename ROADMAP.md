@@ -6,27 +6,31 @@ this plugin doesn't cover yet. Commit this file so it survives between work
 sessions - a prior version of this list (DOCS_TODO.md) was lost because it
 was never added to a release.
 
-## Contributions under review: PR #1 (Ghawken) and issue #2 (simons-plugins)
+## Contributions: Ghawken's PR #1 (split into #4-#9) and issue #2 (simons-plugins)
 
 Taken in 3.12.28: masked WebSocket pings (the cause of the once-a-minute Protect reconnects),
 duplicate `enablePackage` field, empty dynamic-list ids, disabled triggers firing, Take Snapshot
 auth header, Remove Missing Clients on an empty list, Reboot Camera via the legacy route,
-`cryptography` cap on Intel Macs, and PR #3 (create in folder / Last result / no-Protect message).
+`cryptography` cap on Intel Macs, the SSH exit-status timeout, the auto-relock `close` fix, and
+PR #3 (create in folder / Last result / no-Protect message).
 
-**PR #1** (Ghawken) can't be merged as it stands: it forked from 3.12.14, its version numbers
-(3.12.15-3.14.4) collide with ones already used, and it bundles unrelated themes in 16 commits.
-Items from it that are still open, to be taken individually (cherry-picked, so authorship is kept):
-- Read-only mode (opt-in, UniFi Network only) - a feature; owner's decision.
-- Gate / garage-door use for Access doors (position polling, per-door lock, obstruction timing,
-  "position never changes" diagnostics) - a large feature; owner's decision.
-- Separate Event Log and log-file levels, plus keeping the plugin's own debug flag apart from
-  Indigo's `self.debug` (whose setter also switches the Event Log handler to DEBUG).
-- Polling watchdog (reported: after about a day all polled updates stopped with nothing in the
-  log) and an SSH exit-status timeout. Plausible; needs review against our `_polling_loop`.
-- Fill the Access door's `lastAccessUser` / `lastAccessTime` / `deviceType` / `firmwareVersion`
-  from the Access WebSocket - closes a long-standing gap; needs review against our handler.
-- Camera reliability extras from its 3.12.16 commit: de-duplicate doorbell rings by event id,
-  package-camera state mirroring. Not yet reviewed.
+Taken in 3.12.31 (3.12.29 and .30 were never released): all of Ghawken's remaining PR #1 work, which
+he split into six PRs on top of 3.12.28 - #4 separate Event Log / log-file levels, #5 Access door
+states, #6 polling watchdog, #7 doorbell de-dup and package-camera fixes, #8 gate / garage-door
+use (opt-in), #9 read-only mode (opt-in) - plus an automatic read-only sync of the RTSP URL states
+from Protect, and a state-list refresh so a device whose cached state list is stale logs one
+warning instead of an error per state per refresh.
+
+## Planned (owner's request): start RTSP streams automatically for new cameras
+
+An opt-in setting along the lines of **"Automatically start streams if a camera is added"**: when
+a camera is added to Indigo and Protect has no RTSP stream for it, the plugin switches one on, so
+it doesn't have to be done camera by camera with the Enable RTSP Streaming action. Default OFF,
+because unlike the RTSP URL sync (a read-only GET) this changes things on the controller. Not
+built yet. To settle when it is: which qualities to start (high / medium / low, and the package
+lens where a camera has one), whether it applies only to cameras created from now on or also to
+existing cameras that lack a stream, and whether it belongs on the Controller device or in the
+plugin config. It would reuse the existing create path (`create_rtsps_streams`).
 
 **Issue #2** items not yet verified or done (from simons-plugins' review of 3.12.26):
 - Audio detections: the first event frame carries no types and later updates are ignored, so the

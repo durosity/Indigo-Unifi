@@ -4,6 +4,92 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.31] - Ghawken's six PRs merged (log levels, Access door states, watchdog, doorbell, gate, read-only mode) and RTSP URLs restored automatically
+
+*(There is no 3.12.29 or 3.12.30: those numbers were local builds that were never released; their
+changes are included here.)*
+
+**Ghawken** (Glenn Hawken) split his large PR #1 into six PRs on top of 3.12.28 - #4 to #9 - and
+all six are merged here in his stated order, with his commits and credit intact. They compose
+cleanly (the only conflicts were two new constants added side by side). On top of them: an
+automatic RTSP URL sync and a state-list refresh, which came from two bad installs.
+
+**From Ghawken**
+
+- **Separate Event Log and log-file levels (#4).** The single "Show debug info" checkbox is
+  replaced by an **Event Log level** and a **Log file level** under Plugins > UniFi > Configure
+  (Debugging / Informational / Warning / Error, independent of each other). The log file is
+  Indigo's `Logs/com.durosity.indigoplugin.unifi/plugin.log`; set it to Debugging to keep a
+  detailed record to look back at while the Event Log stays quiet. File lines carry the time to
+  the millisecond, level, thread and function. An existing "Show debug info" setting carries over
+  as Event Log level Debugging. Changing the level now also reaches the API, WebSocket and SSH
+  helpers, which previously kept the setting they were created with until a restart. With debug
+  on, a "Polling alive" line appears every 10 minutes. The plugin now keeps its own flag
+  (`self._debug`) instead of Indigo's `self.debug` - a `PluginBase` property whose setter also
+  switches the Event Log handler to DEBUG, so asking for debug in the *file* used to put it in
+  the Event Log too.
+- **Access door states (#5).** `lastAccessUser`, `lastAccessTime`, `deviceType` and
+  `firmwareVersion` were declared but never written. They now come from the Access WebSocket
+  (each granted door event; the door hub's device updates), together with new states
+  `lastAccessMethod` (Remote / NFC / PIN / Face / Mobile ...), `lastDeniedUser` / `lastDeniedTime`,
+  `hubOnline`, `emergency` (none / lockdown / evacuation, with a warning when one starts) and
+  `positionSensorConnected` (wiring only - a reed whose magnet has fallen off still reads as
+  connected). The Developer API's door object carries none of these, so they fill in on the first
+  event after the plugin starts.
+- **Polling watchdog (#6).** Everything not pushed by a WebSocket (stats, re-syncs, door and gate
+  positions, relocks) runs on one polling thread, and nothing noticed if it got stuck - polled
+  updates could silently stop for good. If the thread hasn't ticked for 5 minutes, the watchdog
+  (`runConcurrentThread`, checking every 30 s) logs an error showing where it is stuck and starts
+  a replacement; the stuck one exits if it ever wakes.
+- **One doorbell press rings once (#7).** Protect sends more than one message per press with the
+  same event id, so one press could fire the `doorbellRing` trigger twice and move
+  `lastDoorbellRing` twice, which HomeKit bridges announce as two rings. Rings are now
+  de-duplicated by event id (the last 50 are remembered); a second press within 5 s restarts the
+  `doorbellRinging` auto-clear timer instead of being cleared early by the first press's. The
+  Package Camera is kept in step too: its `doorbellRinging` is cleared along with the camera's
+  (it used to stay on), and it gets the camera's event states from after the write, not before.
+- **Gate / garage-door use of an Access door (#8), opt-in.** For a Door Hub wired to a gate or
+  garage-door opener, a new **Used for** setting on the Access Door device: *Door lock* (the
+  default - unchanged) or *Gate / garage door*. In gate use, Turn On opens and Turn Off closes,
+  each by pulsing the relay (relocked after 5 s); `doorState` is open / closed / opening / closing
+  / stopped, worked out from the door position sensor and a configurable travel time (Access only
+  reports open or closed); a move that doesn't finish in time shows `stopped` for 30 s, and sets
+  `obstructed` only if the optional Obstructed checkbox is ticked. Gate positions are re-read every
+  5 s, other doors at the stats interval. Each door is also updated under its own lock, so a slow
+  read can't land after a newer one; a command sent while the gate is moving the other way waits
+  for that move to finish (a pulse mid-move would stop it). Ordinary doors are unaffected: the
+  code path for a door not set to gate is unchanged.
+- **Read-only mode for UniFi Network (#9), opt-in, off by default.** For setups that only want
+  the plugin as a data source: with it on, the plugin never changes the UniFi Network application
+  - firewall policies, traffic routes, port forwards, WLANs, PoE/port and device control, client
+  purge (which runs as a dry run). Protect, Access and Drive are not restricted: door unlocks,
+  camera controls, RTSP streams and UNAS fan control keep working.
+
+**Mine**
+
+- **RTSP URL states are now read from Protect automatically.** `rtspUrlHigh` / `Medium` / `Low` /
+  `Package` were only ever written by the *Enable RTSP Streaming* action, so anything that reset
+  them - Indigo's state lists being wiped by an install that dropped `Devices.xml`, a device
+  being re-created - left them blank for good although the streams were still enabled in
+  Protect, and anything reading them (a HomeKit camera bridge, for one) lost its video. The plugin
+  now reads each camera's existing streams (a read-only GET; it never creates or deletes a
+  stream) as soon as Protect is up with cameras linked, then with every 15-minute re-sync. A
+  failed read leaves the existing URLs alone. The log says once whether streams were found
+  ("RTSP streams found in Protect for 6 of 6 camera(s)") or that none are enabled.
+- **A stale state list no longer floods the log.** If Indigo's cached state list for a device is
+  out of date, every write used to log a "state key X not defined" error per state and re-send
+  them all on every refresh - about 40 lines per device every few seconds. The plugin now asks
+  Indigo to re-read the device's state list (at most every 10 minutes per device) and, for
+  anything still undefined, skips it and logs a single warning for that device.
+- The plugin still starts if an Indigo lacks the separate Event Log / file log handlers (it falls
+  back to one logger level).
+- README: new Logging, Access doors, Read-only mode and RTSP streams sections.
+
+**Tests**: 120 pass - 73 from 3.12.28, 27 from Ghawken's PRs, 20 new. Run without the changes
+they guard, 16 of my 20 fail (the other 4 guard behaviour that must not change). The gate tests'
+fake device now starts with every state `Devices.xml` declares for the type, as a real Indigo
+device does; it used to start with two and grow keys on write, which a real device can't do.
+
 ## [3.12.28] - Contributor PR merged; the once-a-minute reconnects explained and fixed
 
 *(There is no 3.12.27: that number was a local build that was never released.)*

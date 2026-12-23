@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.28
+# Version: 3.12.31
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -39,7 +39,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.28"
+PLUGIN_VERSION       = "3.12.31"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -79,6 +79,10 @@ LIST_ID_NONE = "none"
 # only counts as DOWN (eventFeedLive False, motion/detection states cleared, a
 # warning logged) once it has been gone longer than this.
 EVENT_FEED_GRACE_SEC         = 30
+
+# After asking Indigo to re-read a device's state list (because we were about to
+# write a state it says is "not defined"), wait this long before asking again.
+STATE_LIST_REFRESH_SEC       = 600
 
 # If a service (Protect, Access) or a whole controller (UNAS, or the main
 # controller after an unexpected error) isn't answering when it starts, keep
@@ -3137,11 +3141,19 @@ class Plugin(indigo.PluginBase):
         event_level, file_level = self._log_levels(prefs)
         self._set_debug(min(event_level, file_level) <= logging.DEBUG)
         self.logger.setLevel(min(event_level, file_level, logging.DEBUG))
-        self.indigo_log_handler.setLevel(event_level)
-        self.plugin_file_handler.setFormatter(logging.Formatter(
-            "%(asctime)s.%(msecs)03d\t%(levelname)s\t%(threadName)s\t%(funcName)s:\t%(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S"))
-        self.plugin_file_handler.setLevel(file_level)
+        event_handler = getattr(self, "indigo_log_handler", None)
+        file_handler  = getattr(self, "plugin_file_handler", None)
+        if event_handler is not None:
+            event_handler.setLevel(event_level)
+        if file_handler is not None:
+            file_handler.setFormatter(logging.Formatter(
+                "%(asctime)s.%(msecs)03d\t%(levelname)s\t%(threadName)s\t%(funcName)s:\t%(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S"))
+            file_handler.setLevel(file_level)
+        if event_handler is None:
+            # An Indigo without the separate handlers: fall back to one level for the
+            # logger rather than failing at start-up.
+            self.logger.setLevel(event_level)
         return event_level, file_level
 
     def _set_debug(self, enabled):
@@ -3332,6 +3344,19 @@ class Plugin(indigo.PluginBase):
         # closing, and only its uiValue says which (3.14.5 merge). If the
         # server's states have no "<key>.ui" entry this keeps the write,
         # which costs a write rather than losing the text.
+        # Keys Indigo has no definition for on this device. Writing one makes Indigo log
+        # a "state key X not defined" ERROR per key - and because an undefined key never
+        # equals the value we hold, it is re-sent on every refresh. After a bad install
+        # wiped the cached state lists that was ~40 error lines per device every few
+        # seconds (seen twice). So ask Indigo to re-read the device's state list from
+        # Devices.xml (rate-limited), re-fetch, and drop whatever is STILL undefined
+        # with one warning per device, instead of an error per key per refresh.
+        missing = [s.get("key") for s in states if s.get("key") not in current.states]
+        if missing:
+            current = self._refresh_state_list(current, dev, missing)
+            states = [s for s in states if s.get("key") in current.states]
+            if not states:
+                return
         changed = [s for s in states
                    if current.states.get(s.get("key")) != s.get("value")
                    or ("uiValue" in s
@@ -4910,6 +4935,60 @@ class Plugin(indigo.PluginBase):
         pkg_dev_id = controller.get("package_cameras", {}).get(str(parent_dev_id))
         self._mirror_states(pkg_dev_id, states)
 
+    def _sync_rtsp_urls(self, controller_id):
+        """Mirror the RTSPS streams that already exist in Protect into each camera's
+        rtspUrlHigh / Medium / Low / Package states.
+
+        READ-ONLY: a GET per camera, never a create or delete - turning streams on or
+        off stays with the Enable / Disable RTSP Streaming actions. Before this, those
+        states were only ever written by the Enable action, so anything that reset them
+        (Indigo's state lists wiped by a bad install, a device re-created) left them blank
+        for good even though the streams were still enabled in Protect - and anything
+        reading them, such as a HomeKit camera bridge, lost its video.
+
+        A failed read leaves a camera's existing URLs alone: an error says nothing about
+        whether its streams still exist."""
+        controller = self.controllers.get(controller_id)
+        api = controller.get("protect_api") if controller else None
+        if not api:
+            return
+        total = with_streams = 0
+        for camera_id, dev_id in list(controller.get("cameras", {}).items()):
+            if dev_id not in indigo.devices:
+                continue
+            dev = indigo.devices[dev_id]
+            try:
+                streams = api.get_rtsps_streams(camera_id) or {}
+            except Exception as e:
+                if self._debug:
+                    self.logger.debug(f"{dev.name}: RTSP stream read failed, URLs left as they were: {e}")
+                continue
+            urls = {q: streams.get(q) or "" for q in ("high", "medium", "low", "package")}
+            total += 1
+            with_streams += any(urls.values())
+            self._apply_device_states(dev, [
+                {"key": "rtspUrlHigh",    "value": urls["high"]},
+                {"key": "rtspUrlMedium",  "value": urls["medium"]},
+                {"key": "rtspUrlLow",     "value": urls["low"]},
+                {"key": "rtspUrlPackage", "value": urls["package"]},
+            ])
+            self._mirror_to_package_camera(controller_id, camera_id,
+                                           [{"key": "rtspUrlPackage", "value": urls["package"]}])
+        if not total:
+            return
+        if not controller.get("rtsp_reported"):
+            # Once per connection, at info level, so it's visible whether the streams
+            # were found - or genuinely aren't enabled in Protect.
+            controller["rtsp_reported"] = True
+            if with_streams:
+                self.logger.info(f"RTSP streams found in Protect for {with_streams} of {total} "
+                                 f"camera(s); their URL states are up to date")
+            else:
+                self.logger.info(f"No RTSP streams are enabled in Protect for any of the {total} "
+                                 f"camera(s) - use the Enable RTSP Streaming action to turn them on")
+        elif self._debug:
+            self.logger.debug(f"RTSP URLs synced: {with_streams} of {total} camera(s) have streams")
+
     def _setup_packagecam_link(self, dev):
         cid, controller = self._get_controller(dev)
         parent_dev_id = dev.pluginProps.get("parentCameraId", "")
@@ -5252,6 +5331,19 @@ class Plugin(indigo.PluginBase):
         if controller.get("protect_events_ws") is not None:
             self._check_event_feed_health(controller_id)
 
+        # RTSP URLs: once as soon as Protect is up with cameras linked (it can connect late,
+        # after a background retry, so don't wait for the 15-minute re-sync), then with each
+        # re-sync. (Protect connecting late just means protect_api appears later, with the
+        # flag still unset, so this fires on the next tick.)
+        if (controller.get("protect_api") is not None and controller.get("cameras")
+                and not controller.get("rtsp_synced")):
+            controller["rtsp_synced"] = True
+            try:
+                self._sync_rtsp_urls(controller_id)
+            except Exception as e:
+                if self._debug:
+                    self.logger.debug(f"RTSP URL sync error: {e}")
+
         # Aggressive mode short-circuits both intervals to AGGRESSIVE_INTERVAL_SEC
         if controller.get("aggressive"):
             stats_iv  = AGGRESSIVE_INTERVAL_SEC
@@ -5356,12 +5448,46 @@ class Plugin(indigo.PluginBase):
             self.logger.debug(f"Sanity re-sync for controller {controller_id}")
         self._refresh_stats(controller_id)
 
+        # RTSP URLs are not part of the stats - they live in a separate Protect resource.
+        try:
+            self._sync_rtsp_urls(controller_id)
+        except Exception as e:
+            if self._debug:
+                self.logger.debug(f"RTSP URL sync error: {e}")
+
         # Update controller-level states
         try:
             self._update_controller_states(controller_id)
         except Exception as e:
             if self._debug:
                 self.logger.debug(f"Controller state refresh error: {e}")
+
+    def _refresh_state_list(self, current, dev, missing):
+        """Ask Indigo to re-read `dev`'s state list (at most once per
+        STATE_LIST_REFRESH_SEC), and return the freshly fetched device. Warns once per
+        device if some of `missing` are still undefined afterwards."""
+        refreshed_at = self.__dict__.setdefault("_state_list_refreshed", {})
+        warned       = self.__dict__.setdefault("_state_list_warned", set())
+        now = time.time()
+        if now - refreshed_at.get(dev.id, 0) >= STATE_LIST_REFRESH_SEC:
+            refreshed_at[dev.id] = now
+            try:
+                current.stateListOrDisplayStateIdChanged()
+                current = indigo.devices[dev.id]
+                if self._debug and all(k in current.states for k in missing):
+                    self.logger.debug(f"{dev.name}: state list was out of date - refreshed")
+            except Exception as e:
+                if self._debug:
+                    self.logger.debug(f"{dev.name}: state list refresh failed: {e}")
+        still = [k for k in missing if k not in current.states]
+        if still and dev.id not in warned:
+            warned.add(dev.id)
+            shown = ", ".join(still[:4]) + (f" and {len(still) - 4} more" if len(still) > 4 else "")
+            self.logger.warning(
+                f"{dev.name}: Indigo has no definition for {len(still)} of this device's states "
+                f"({shown}) - skipping them. Reloading the plugin usually fixes this; if it "
+                f"persists, the device may need to be re-created.")
+        return current
 
     def _update_controller_states(self, controller_id):
         """Confirmed real sources for every field here (3.12.11) - none
