@@ -22,6 +22,7 @@ import re
 import socket
 import ssl
 import struct
+import sys
 import zlib
 import threading
 import time
@@ -55,6 +56,7 @@ ACCESS_METHODS = {
     "FACE": "Face", "MOBILE_TAP": "Mobile", "MOBILE": "Mobile", "TOUCH_PASS": "Touch Pass",
     "QR_CODE": "QR code", "BUTTON": "Exit button", "WAVE": "Wave",
 }
+POLL_STALL_SEC               = 300   # polling thread silent this long = stuck; restart it
 
 # WebSocket reconnect backoff
 WS_RECONNECT_INITIAL_SEC     = 5
@@ -3040,6 +3042,11 @@ class Plugin(indigo.PluginBase):
 
         self.polling_thread    = None
         self.stop_polling      = False
+        # Polling watchdog (runConcurrentThread): the loop stamps
+        # _poll_heartbeat every tick; _poll_generation lets a replacement
+        # loop take over while a stuck one, if it ever wakes, exits.
+        self._poll_heartbeat   = time.time()
+        self._poll_generation  = 0
 
         # Load embedded fan control assets that the plugin deploys to UNAS
         # over SSH. These ship inside the plugin bundle, next to plugin.py.
@@ -3162,9 +3169,39 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"Debug logging: Event Log {logging.getLevelName(event_level)}, "
                              f"file {logging.getLevelName(file_level)}")
         self.stop_polling   = False
-        self.polling_thread = threading.Thread(target=self._polling_loop, daemon=True,
-                                               name="unifi-poll")
+        self._start_polling_thread()
+
+    def _start_polling_thread(self):
+        self._poll_generation += 1
+        self._poll_heartbeat = time.time()
+        self.polling_thread = threading.Thread(target=self._polling_loop,
+                                               args=(self._poll_generation,), daemon=True,
+                                               name=f"unifi-poll-{self._poll_generation}")
         self.polling_thread.start()
+
+    def runConcurrentThread(self):
+        """Polling watchdog. Every state update not driven by a WebSocket
+        (door/gate positions, stats, re-syncs, relocks) runs on the one
+        polling thread, so if anything there blocks, the plugin goes quiet
+        without an error. If the loop hasn't ticked for POLL_STALL_SEC, log
+        where it is stuck and start a fresh one."""
+        try:
+            while True:
+                self.sleep(30)
+                stalled = time.time() - self._poll_heartbeat
+                if self.stop_polling or stalled < POLL_STALL_SEC:
+                    continue
+                where = "unknown"
+                thread = self.polling_thread
+                frame = sys._current_frames().get(thread.ident) if thread else None
+                if frame is not None:
+                    where = "".join(traceback.format_stack(frame)[-6:])
+                self.logger.error(
+                    f"Polling has been stuck for {stalled:.0f}s - starting a new polling "
+                    f"thread. Stuck at:\n{where}")
+                self._start_polling_thread()
+        except self.StopThread:
+            pass
 
     def shutdown(self):
         self.logger.info("Shutting down UniFi Plugin")
@@ -4928,15 +4965,26 @@ class Plugin(indigo.PluginBase):
     # Polling loop
     # ------------------------------------------------------------------
 
-    def _polling_loop(self):
+    def _polling_loop(self, generation=0):
         """Tiered polling: stats interval (CPU/mem/temp), sanity interval (full re-sync)."""
-        while not self.stop_polling:
+        last_alive_log = 0
+        while not self.stop_polling and generation == self._poll_generation:
+            self._poll_heartbeat = time.time()
+            if self._debug and self._poll_heartbeat - last_alive_log >= 600:
+                # A marker every 10 min, so a debug log shows when polling
+                # last ran if updates ever stop again.
+                last_alive_log = self._poll_heartbeat
+                self.logger.debug(f"Polling alive: {len(self.controllers)} controller(s), "
+                                  f"{threading.active_count()} threads")
             try:
                 now = time.time()
                 # Controllers that failed to start aren't in self.controllers, so
                 # the loop below can never see them - retry those separately.
                 self._maybe_retry_starts(now)
                 for cid in list(self.controllers.keys()):
+                    if generation != self._poll_generation:
+                        return   # replaced by the watchdog while stuck
+                    self._poll_heartbeat = time.time()
                     try:
                         self._poll_controller(cid, now)
                     except Exception as e:
