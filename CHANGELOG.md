@@ -4,6 +4,39 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.32] - A gateway can no longer be disabled from Indigo; the RTSP sync no longer trips Protect's rate limit; the debug dump shows every field of a device
+
+- **A gateway can no longer be disabled from Indigo.** Turning a network device Off in Indigo
+  (or Toggle, or the Disable action) sets its `disabled` flag on the controller. On a gateway -
+  the router - that is never what anyone wants, and UniFi Network draws a disabled one greyed
+  out, which is how it was found: a UDM Pro had been flagged disabled for weeks (it still showed
+  "Online", and still routed) and nothing said so. The plugin now refuses to disable a gateway
+  (device types `udm`, `ugw`, `uxg`, `ucg`) however it is asked, logs a warning saying why, and
+  puts the Indigo device's real state back. Turning it On, to enable it, still works, and every
+  other kind of device behaves as before. If the controller ever reports a gateway as disabled
+  (set from the UniFi UI or app, which the plugin can't prevent) it warns once, naming the fix,
+  and says so when it clears; it does not change anything on the controller by itself.
+- **The RTSP URL sync is now paced and runs off the polling thread.** 3.12.31 read every camera's
+  streams in one quick burst every 15 minutes, and Protect rate-limits its integration API: on a
+  live system the later cameras got HTTP 429 "Too many requests" (6 of 10 at each re-sync; the
+  start-up read, which isn't competing with anything, got all 10). It did no harm to the data - a
+  failed read leaves a camera's URLs alone - but the plugin shouldn't keep rate-limiting the
+  controller, and a snapshot or camera command landing in the same moment could be refused. Now
+  the sync reads one camera a second, on its own thread so door and gate polling is never held
+  up; on a 429 it stops, waits a minute and carries on with only the cameras it hasn't read (up
+  to three times), and anything still unread is picked up by the next pass. Only one pass runs at
+  a time, and a shutdown cuts the wait short. If some cameras couldn't be read the log says so
+  ("... (2 more could not be read yet and will be retried)") instead of implying they were.
+- **The debug dump of a network device now shows every field.** It was cut at 4,000 characters,
+  and a switch's long `port_table` meant the cut landed in the middle of the ports, hiding every
+  field after them (uplink, temperatures, client counts, power budget ...). Long lists are now
+  cut to their first entry plus a count, so the whole payload fits (limit raised to 12,000).
+  The point is to see what a switch actually reports, so that what is worth turning into a state
+  can be chosen from evidence (see ROADMAP.md).
+- Tests: 153 pass (120 from 3.12.31 + 33 new). Run against the 3.12.31 code, 32 of the 44 tests
+  covering these changes fail; the other 12 check behaviour that must not change (turning a
+  gateway On still works, other devices still turn Off, the re-sync still triggers a sync).
+
 ## [3.12.31] - Ghawken's six PRs merged (log levels, Access door states, watchdog, doorbell, gate, read-only mode) and RTSP URLs restored automatically
 
 *(There is no 3.12.29 or 3.12.30: those numbers were local builds that were never released; their

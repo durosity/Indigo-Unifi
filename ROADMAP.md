@@ -21,6 +21,28 @@ use (opt-in), #9 read-only mode (opt-in) - plus an automatic read-only sync of t
 from Protect, and a state-list refresh so a device whose cached state list is stale logs one
 warning instead of an error per state per refresh.
 
+## Idea: re-enable a disabled gateway automatically
+
+3.12.32 refuses to disable a gateway from Indigo and warns once if the controller reports one as
+disabled (which can only then have been set in the UniFi UI or app). It deliberately does not
+change the controller by itself. An opt-in "re-enable my gateway automatically" setting is
+possible if the warning ever proves not to be enough.
+
+## Planned (owner noticed): a switch's device shows few details
+
+A UniFi Network device shows only what its type reports, from one shared list of states: access
+points get client counts, channels and satisfaction; the LTE unit gets the cellular states; a
+switch gets status, model, firmware, address, uptime, CPU, memory, LED, update-available, port
+count and total PoE draw. The rest (client counts, channels, cellular, temperature on a model
+with no sensor) stay at 0 or blank, which makes a switch look empty. The per-port details live on
+the separate Port devices (Discover ports), not on the switch.
+
+To do: capture a real switch payload with the debug log (3.12.32 now dumps all of it, where it
+used to be cut off inside the port list), then choose which fields are worth turning into
+switch-only states - candidates include uplink port and speed, connected-client count, PoE budget
+and percentage used, ports up, temperature where reported, serial number, last seen and adopted
+time. Also consider hiding the AP and cellular states on devices that can never fill them.
+
 ## Planned (owner's request): start RTSP streams automatically for new cameras
 
 An opt-in setting along the lines of **"Automatically start streams if a camera is added"**: when

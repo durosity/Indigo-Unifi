@@ -201,7 +201,9 @@ directly to that port with Bearer auth.
 - **Camera**: set recording mode, set IR mode, status light, overlays,
   status message, detections, reboot, take snapshot
 - **Network device**: restart, enable/disable/toggle, set/toggle LED,
-  locate (flash LEDs)
+  locate (flash LEDs). A **gateway** (UDM, USG, UXG, Cloud Gateway) can never be
+  disabled from Indigo - Off, Toggle and Disable are refused with a warning - but can
+  always be turned On to enable it
 - **Port**: enable, disable, power-cycle, set PoE mode
 - **Client**: block, unblock, reconnect
 - **Access**: unlock door

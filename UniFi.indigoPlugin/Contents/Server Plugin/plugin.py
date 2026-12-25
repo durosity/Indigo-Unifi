@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.31
+# Version: 3.12.32
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -39,7 +39,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.31"
+PLUGIN_VERSION       = "3.12.32"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -83,6 +83,18 @@ EVENT_FEED_GRACE_SEC         = 30
 # After asking Indigo to re-read a device's state list (because we were about to
 # write a state it says is "not defined"), wait this long before asking again.
 STATE_LIST_REFRESH_SEC       = 600
+
+# The RTSP URL sync asks Protect about one camera at a time. Protect rate-limits its
+# integration API (HTTP 429) - a burst of ten reads got only four through - so the sync
+# paces itself, and on a 429 stops, waits and carries on with the cameras it hasn't read.
+RTSP_SYNC_SPACING_SEC        = 1.0
+RTSP_SYNC_RETRY_SEC          = 60
+RTSP_SYNC_MAX_RETRIES        = 3
+
+# UniFi device `type` values of gateways (UDM / UDM Pro / UDR / Cloud Gateways, USG, UXG).
+# The plugin never disables one: it is the router, and a disabled gateway is drawn greyed
+# out in UniFi Network. See Plugin._refuse_to_disable_gateway.
+GATEWAY_DEVICE_TYPES         = frozenset({"udm", "ugw", "uxg", "ucg"})
 
 # If a service (Protect, Access) or a whole controller (UNAS, or the main
 # controller after an unexpected error) isn't answering when it starts, keep
@@ -4936,8 +4948,47 @@ class Plugin(indigo.PluginBase):
         self._mirror_states(pkg_dev_id, states)
 
     def _sync_rtsp_urls(self, controller_id):
-        """Mirror the RTSPS streams that already exist in Protect into each camera's
-        rtspUrlHigh / Medium / Low / Package states.
+        """Start a background pass that mirrors the RTSPS streams that already exist in
+        Protect into each camera's rtspUrl* states (see _rtsp_sync_pass).
+
+        It runs on its own thread, not the polling thread: the pass deliberately takes a
+        while (a camera a second, longer if Protect rate-limits it) and must not hold up
+        door and gate polling. At most one pass runs per controller; a call while one is
+        already running does nothing."""
+        controller = self.controllers.get(controller_id)
+        if not controller or not controller.get("protect_api"):
+            return
+        if controller.get("rtsp_sync_running"):
+            return
+        controller["rtsp_sync_running"] = True
+        try:
+            threading.Thread(target=self._rtsp_sync_worker, args=(controller_id,), daemon=True,
+                             name="unifi-rtsp-sync").start()
+        except Exception:
+            controller["rtsp_sync_running"] = False
+            raise
+
+    def _rtsp_sync_worker(self, controller_id):
+        try:
+            self._rtsp_sync_pass(controller_id)
+        except Exception as e:
+            if self._debug:
+                self.logger.debug(f"RTSP URL sync error: {e}")
+        finally:
+            controller = self.controllers.get(controller_id)
+            if controller is not None:
+                controller["rtsp_sync_running"] = False
+
+    def _rtsp_sleep(self, seconds):
+        """Sleep in one-second steps so a plugin shutdown isn't held up."""
+        for _ in range(int(seconds)):
+            if self.stop_polling:
+                return
+            time.sleep(1)
+
+    def _rtsp_sync_pass(self, controller_id):
+        """One pass: read each linked camera's existing streams from Protect and copy the
+        URLs into rtspUrlHigh / Medium / Low / Package.
 
         READ-ONLY: a GET per camera, never a create or delete - turning streams on or
         off stays with the Enable / Disable RTSP Streaming actions. Before this, those
@@ -4946,46 +4997,77 @@ class Plugin(indigo.PluginBase):
         for good even though the streams were still enabled in Protect - and anything
         reading them, such as a HomeKit camera bridge, lost its video.
 
+        Paced, because Protect rate-limits its integration API: one camera per
+        RTSP_SYNC_SPACING_SEC. On an HTTP 429 it stops, waits RTSP_SYNC_RETRY_SEC and
+        carries on with the cameras it hasn't read yet (up to RTSP_SYNC_MAX_RETRIES times);
+        anything still unread is picked up by the next pass.
+
         A failed read leaves a camera's existing URLs alone: an error says nothing about
         whether its streams still exist."""
         controller = self.controllers.get(controller_id)
         api = controller.get("protect_api") if controller else None
         if not api:
             return
-        total = with_streams = 0
-        for camera_id, dev_id in list(controller.get("cameras", {}).items()):
-            if dev_id not in indigo.devices:
-                continue
-            dev = indigo.devices[dev_id]
-            try:
-                streams = api.get_rtsps_streams(camera_id) or {}
-            except Exception as e:
+        pending = list(controller.get("cameras", {}).items())
+        total = with_streams = unread = retries = 0
+        while pending and not self.stop_polling:
+            remaining = []
+            for i, (camera_id, dev_id) in enumerate(pending):
+                if self.stop_polling:
+                    return
+                if dev_id not in indigo.devices:
+                    continue
+                dev = indigo.devices[dev_id]
+                try:
+                    streams = api.get_rtsps_streams(camera_id) or {}
+                except Exception as e:
+                    if "HTTP 429" in str(e):
+                        remaining = pending[i:]          # this camera and every one after it
+                        break
+                    if self._debug:
+                        self.logger.debug(f"{dev.name}: RTSP stream read failed, URLs left as they were: {e}")
+                    time.sleep(RTSP_SYNC_SPACING_SEC)
+                    continue
+                urls = {q: streams.get(q) or "" for q in ("high", "medium", "low", "package")}
+                total += 1
+                with_streams += any(urls.values())
+                self._apply_device_states(dev, [
+                    {"key": "rtspUrlHigh",    "value": urls["high"]},
+                    {"key": "rtspUrlMedium",  "value": urls["medium"]},
+                    {"key": "rtspUrlLow",     "value": urls["low"]},
+                    {"key": "rtspUrlPackage", "value": urls["package"]},
+                ])
+                self._mirror_to_package_camera(controller_id, camera_id,
+                                               [{"key": "rtspUrlPackage", "value": urls["package"]}])
+                time.sleep(RTSP_SYNC_SPACING_SEC)
+            if not remaining:
+                break
+            retries += 1
+            if retries > RTSP_SYNC_MAX_RETRIES:
+                unread = len(remaining)
                 if self._debug:
-                    self.logger.debug(f"{dev.name}: RTSP stream read failed, URLs left as they were: {e}")
-                continue
-            urls = {q: streams.get(q) or "" for q in ("high", "medium", "low", "package")}
-            total += 1
-            with_streams += any(urls.values())
-            self._apply_device_states(dev, [
-                {"key": "rtspUrlHigh",    "value": urls["high"]},
-                {"key": "rtspUrlMedium",  "value": urls["medium"]},
-                {"key": "rtspUrlLow",     "value": urls["low"]},
-                {"key": "rtspUrlPackage", "value": urls["package"]},
-            ])
-            self._mirror_to_package_camera(controller_id, camera_id,
-                                           [{"key": "rtspUrlPackage", "value": urls["package"]}])
+                    self.logger.debug(f"RTSP sync: Protect is still rate-limiting; {unread} camera(s) "
+                                      f"left for the next pass")
+                break
+            if self._debug:
+                self.logger.debug(f"RTSP sync: Protect rate-limited the reads (HTTP 429); waiting "
+                                  f"{RTSP_SYNC_RETRY_SEC}s, then carrying on with {len(remaining)} camera(s)")
+            self._rtsp_sleep(RTSP_SYNC_RETRY_SEC)
+            pending = remaining
         if not total:
             return
         if not controller.get("rtsp_reported"):
             # Once per connection, at info level, so it's visible whether the streams
             # were found - or genuinely aren't enabled in Protect.
-            controller["rtsp_reported"] = True
+            if not unread:
+                controller["rtsp_reported"] = True
+            note = f" ({unread} more could not be read yet and will be retried)" if unread else ""
             if with_streams:
                 self.logger.info(f"RTSP streams found in Protect for {with_streams} of {total} "
-                                 f"camera(s); their URL states are up to date")
+                                 f"camera(s); their URL states are up to date{note}")
             else:
                 self.logger.info(f"No RTSP streams are enabled in Protect for any of the {total} "
-                                 f"camera(s) - use the Enable RTSP Streaming action to turn them on")
+                                 f"camera(s) - use the Enable RTSP Streaming action to turn them on{note}")
         elif self._debug:
             self.logger.debug(f"RTSP URLs synced: {with_streams} of {total} camera(s) have streams")
 
@@ -6604,6 +6686,24 @@ class Plugin(indigo.PluginBase):
         except Exception as e:
             self.logger.error(f"Net device {mac} state update error: {e}")
 
+    @staticmethod
+    def _summarise_payload(device):
+        """A copy of a controller payload with every list longer than one entry cut to its
+        first entry plus a count - a switch's port_table, port_overrides, radio tables.
+
+        For the debug dump: those lists are long, so the dump used to be cut off partway
+        through them, hiding every field after them (uplink, temperatures, client counts,
+        power budget ...) - exactly the fields needed to see what a device reports."""
+        if not isinstance(device, dict):
+            return device
+        out = {}
+        for key, value in device.items():
+            if isinstance(value, list) and len(value) > 1:
+                out[key] = [value[0], f"... and {len(value) - 1} more ({len(value)} in total)"]
+            else:
+                out[key] = value
+        return out
+
     def _apply_netdev_state(self, controller_id, mac, device):
         controller = self.controllers.get(controller_id)
         if not controller:
@@ -6624,9 +6724,9 @@ class Plugin(indigo.PluginBase):
         # payload diagnosis this session (cameras, doors, etc).
         if self._debug:
             try:
-                dev_dump = json.dumps(device, default=str, indent=2)
-                if len(dev_dump) > 4000:
-                    dev_dump = dev_dump[:4000] + "\n…(truncated)"
+                dev_dump = json.dumps(self._summarise_payload(device), default=str, indent=2)
+                if len(dev_dump) > 12000:
+                    dev_dump = dev_dump[:12000] + "\n…(truncated)"
                 self.logger.debug(
                     f"[Network raw device payload: {device.get('name', mac)} "
                     f"| type={device.get('type', 'unknown')} | model={device.get('model', '?')}]\n{dev_dump}"
@@ -6639,6 +6739,8 @@ class Plugin(indigo.PluginBase):
 
         is_connected = device.get("state", 0) == 1
         is_disabled  = bool(device.get("disabled", False))
+        if str(device.get("type", "")).lower() in GATEWAY_DEVICE_TYPES:
+            self._note_gateway_disabled(dev, is_disabled)
 
         states = [
             {"key": "status",          "value": "online" if is_connected else "offline"},
@@ -10849,6 +10951,9 @@ class Plugin(indigo.PluginBase):
                 d = api.get_device(mac)
                 if not d:
                     return
+                if not target and self._refuse_to_disable_gateway(dev, d):
+                    self._update_netdev_states(cid, mac)       # put the device's real state back
+                    return
                 api.disable_device(d["_id"], disabled=not target)
                 self.logger.info(f"{dev.name}: {'Enabled' if target else 'Disabled'}")
                 self._update_netdev_states(cid, mac)
@@ -11056,6 +11161,36 @@ class Plugin(indigo.PluginBase):
         except Exception as e:
             self.logger.error(f"restartController error: {e}")
 
+    def _refuse_to_disable_gateway(self, dev, controller_record):
+        """True - after saying so in the log - if `controller_record` (the controller's own
+        record of the device) is a gateway, which this plugin never disables.
+
+        Turning a network device Off in Indigo (or Toggle, or the Disable action) sets its
+        `disabled` flag on the controller. On a gateway that is never what anyone wants - it
+        is the router, and UniFi Network draws a disabled one greyed out - but it is easy to
+        do by accident (a scene, an "all off", a HomeKit switch). Turning it On, to enable it
+        again, is always allowed."""
+        if str((controller_record or {}).get("type", "")).lower() not in GATEWAY_DEVICE_TYPES:
+            return False
+        self.logger.warning(
+            f"{dev.name}: refusing to disable a gateway - it is your router, and a disabled gateway "
+            f"shows greyed out in UniFi Network. Turning it On is still allowed.")
+        return True
+
+    def _note_gateway_disabled(self, dev, is_disabled):
+        """Warn - once - when the controller reports a gateway as disabled (set from the UniFi
+        UI or app, since this plugin won't), and say so when it clears. It does not change
+        anything on the controller."""
+        flagged = self.__dict__.setdefault("_gateway_disabled_flagged", set())
+        if is_disabled and dev.id not in flagged:
+            flagged.add(dev.id)
+            self.logger.warning(
+                f"{dev.name}: the controller has this gateway marked as DISABLED (it shows greyed "
+                f"out in UniFi Network). Turn this Indigo device On to enable it again.")
+        elif not is_disabled and dev.id in flagged:
+            flagged.discard(dev.id)
+            self.logger.info(f"{dev.name}: this gateway is enabled again")
+
     def actionDisableDevice(self, action):
         try:
             dev = indigo.devices[action.deviceId]
@@ -11065,6 +11200,9 @@ class Plugin(indigo.PluginBase):
             api = controller["network_api"]
             d   = api.get_device(dev.pluginProps.get("deviceMac", ""))
             if not d:
+                return
+            if self._refuse_to_disable_gateway(dev, d):
+                self._update_netdev_states(cid, dev.pluginProps.get("deviceMac", "").lower())
                 return
             api.disable_device(d["_id"], disabled=True)
             self.logger.info(f"{dev.name}: Disabled")
