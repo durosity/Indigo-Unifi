@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.32
+# Version: 3.12.33
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -39,7 +39,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.32"
+PLUGIN_VERSION       = "3.12.33"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -1008,6 +1008,8 @@ class UnifiNetworkAPI:
         primary firewall system on UDM/UDR consoles) - includes Ubiquiti's
         own predefined policies alongside any user-created ones."""
         result = self._legacy_request("GET", f"/proxy/network/v2/api/site/{self.site}/firewall-policies")
+        if not isinstance(result, list) and self.logger:
+            self.logger.debug(f"Firewall policies: expected a list, got {type(result).__name__}: {str(result)[:300]}")
         return result if isinstance(result, list) else []
 
     def set_firewall_policy_enabled(self, policy_id, enabled):
@@ -8332,6 +8334,22 @@ class Plugin(indigo.PluginBase):
             out.append((str(d.id), d.name))
         return out
 
+    def _dialog_controller_id(self, valuesDict, devId=0):
+        """The controller a dialog's menus and buttons refer to (0 if none).
+
+        A menu with a single entry is *shown* as selected, but nothing is stored unless the
+        user changes it - and with one controller there is nothing to change it to. So when the
+        dialog's value is blank and there is exactly one UniFi controller, that controller is the
+        one meant. `devId`, where an action/event dialog passes one, still takes priority."""
+        try:
+            cid = int(devId or (valuesDict or {}).get("controllerId", 0) or 0)
+        except (TypeError, ValueError):
+            cid = 0
+        if cid:
+            return cid
+        only = [d.id for d in indigo.devices.iter("self.unifiController")]
+        return only[0] if len(only) == 1 else 0
+
     # Fields the dialog writes back that must not restart the controller.
     _NO_RESTART_PROPS = ("createFolderId", "createResult")
 
@@ -8359,6 +8377,12 @@ class Plugin(indigo.PluginBase):
     }
 
     def validateDeviceConfigUi(self, valuesDict, typeId, devId):
+        # A single-entry controller menu shows its entry as selected without storing it: store it,
+        # or the saved device would have no controller at all.
+        if "controllerId" in valuesDict and not str(valuesDict.get("controllerId") or "").strip():
+            only = self._dialog_controller_id({})
+            if only:
+                valuesDict["controllerId"] = str(only)
         if typeId == "unifiController":
             # The last-result text is display only; do not save it into pluginProps.
             valuesDict["createResult"] = ""
@@ -8425,7 +8449,7 @@ class Plugin(indigo.PluginBase):
         isn't, rather than returning nothing."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             bootstrap = {}
             if controller and "protect_api" in controller:
@@ -8461,15 +8485,22 @@ class Plugin(indigo.PluginBase):
         useful, and there are usually dozens of them."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             if controller and "network_api" in controller:
-                for p in controller["network_api"].get_firewall_policies():
-                    if not p.get("predefined", False):
-                        out.append((p.get("_id", ""), p.get("name", "Unnamed")))
+                policies = controller["network_api"].get_firewall_policies()
+                custom = [p for p in policies if not p.get("predefined", False)]
+                for p in custom:
+                    out.append((p.get("_id", ""), p.get("name", "Unnamed")))
+                self.logger.debug(
+                    f"Firewall Policy list: controller {controller_id} returned {len(policies)} "
+                    f"policies, {len(custom)} of them your own")
+            else:
+                self.logger.debug(
+                    f"Firewall Policy list: no connected controller to ask (dialog controllerId="
+                    f"{(valuesDict or {}).get('controllerId')!r}, connected controllers: {len(self.controllers)})")
         except Exception as e:
-            if self._debug:
-                self.logger.debug(f"getFirewallPolicyList error: {e}")
+            self.logger.debug(f"getFirewallPolicyList error: {e}")
         if not out:
             out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
         return out
@@ -8479,7 +8510,7 @@ class Plugin(indigo.PluginBase):
         commissioned on the selected controller."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             if controller and "network_api" in controller:
                 for n in controller["network_api"].get_matter_nodes():
@@ -8497,7 +8528,7 @@ class Plugin(indigo.PluginBase):
         controller."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             if controller and "network_api" in controller:
                 for br in controller["network_api"].get_thread_border_routers():
@@ -8517,7 +8548,7 @@ class Plugin(indigo.PluginBase):
         selected controller."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             if controller and "network_api" in controller:
                 for r in controller["network_api"].get_traffic_routes():
@@ -8534,7 +8565,7 @@ class Plugin(indigo.PluginBase):
         """Dynamic menu: port forward rules on the selected controller."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             if controller and "network_api" in controller:
                 for f in controller["network_api"].get_port_forwards():
@@ -8551,7 +8582,7 @@ class Plugin(indigo.PluginBase):
         """Dynamic menu: WLANs/SSIDs on the selected controller."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             if controller and "network_api" in controller:
                 for w in controller["network_api"].get_wlans():
@@ -8602,7 +8633,7 @@ class Plugin(indigo.PluginBase):
         message says so rather than implying something is broken."""
         out = []
         try:
-            controller_id = int((valuesDict or {}).get("controllerId", 0) or 0)
+            controller_id = self._dialog_controller_id(valuesDict)
             controller = self.controllers.get(controller_id)
             if controller and "protect_api" in controller:
                 for p in controller["protect_api"].get_alarm_profiles():
@@ -8838,7 +8869,7 @@ class Plugin(indigo.PluginBase):
         3.12.9 picks up package cameras for cameras created before this
         feature existed, not just newly-discovered ones."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error("Cannot discover cameras: Protect not connected on controller")
@@ -8871,7 +8902,7 @@ class Plugin(indigo.PluginBase):
 
     def createSensorDevices(self, valuesDict, typeId, devId):
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error("Cannot discover sensors: Protect not connected")
@@ -8901,7 +8932,7 @@ class Plugin(indigo.PluginBase):
 
     def createNetworkDevices(self, valuesDict, typeId, devId):
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover network devices: Network not connected")
@@ -8935,7 +8966,7 @@ class Plugin(indigo.PluginBase):
         policies aren't included, there are usually dozens of them and
         toggling them from automation is rarely useful)."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover firewall policies: Network not connected")
@@ -8964,7 +8995,7 @@ class Plugin(indigo.PluginBase):
     def createTrafficRouteDevices(self, valuesDict, typeId, devId):
         """Create a device for every traffic route."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover traffic routes: Network not connected")
@@ -8991,7 +9022,7 @@ class Plugin(indigo.PluginBase):
     def createPortForwardDevices(self, valuesDict, typeId, devId):
         """Create a device for every port forward rule."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover port forwards: Network not connected")
@@ -9018,7 +9049,7 @@ class Plugin(indigo.PluginBase):
     def createWLANDevices(self, valuesDict, typeId, devId):
         """Create a device for every WLAN/SSID."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover WLANs: Network not connected")
@@ -9048,7 +9079,7 @@ class Plugin(indigo.PluginBase):
         case for anyone without any Matter/Thread devices commissioned
         via UniFi."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover Matter nodes: Network not connected")
@@ -9080,7 +9111,7 @@ class Plugin(indigo.PluginBase):
         zero is the expected, common case for anyone without any Thread
         border routers (e.g. HomePods) active on their network."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover Thread border routers: Network not connected")
@@ -9113,7 +9144,7 @@ class Plugin(indigo.PluginBase):
         is the expected, common case without real Alarm Manager hardware
         to confirm the real data location against."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error("Cannot discover alarm profiles: Protect not connected")
@@ -9158,7 +9189,7 @@ class Plugin(indigo.PluginBase):
         nothing, same as the alarm profile discovery above when its own
         data isn't available either."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error("Cannot discover package cameras: Protect not connected")
@@ -9198,7 +9229,7 @@ class Plugin(indigo.PluginBase):
     def createPortDevices(self, valuesDict, typeId, devId):
         """Create devices for ports of a switch."""
         try:
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             parent_id     = int(valuesDict.get("parentDevice", 0))
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
@@ -9238,7 +9269,7 @@ class Plugin(indigo.PluginBase):
 
     def createAccessDoors(self, valuesDict, typeId, devId):
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "access_api" not in controller:
                 self.logger.error("Cannot discover doors: Access not connected")
@@ -9277,7 +9308,7 @@ class Plugin(indigo.PluginBase):
 
     def createFanDevice(self, valuesDict, typeId, devId):
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "drive_api" not in controller:
                 self.logger.error("Cannot create Fan device: Drive not connected")
@@ -9333,7 +9364,7 @@ class Plugin(indigo.PluginBase):
         when fans aren't actually changing despite SSH writes succeeding."""
         ssh = None
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
 
             ssh, address, err = self._ssh_from_valuesDict(valuesDict, controller)
@@ -9372,7 +9403,7 @@ class Plugin(indigo.PluginBase):
         dialog so the user doesn't need to save first."""
         ssh = None
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
 
             ssh, address, err = self._ssh_from_valuesDict(valuesDict, controller)
@@ -9443,7 +9474,7 @@ class Plugin(indigo.PluginBase):
         SSH client from the values currently in the config dialog."""
         ssh = None
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
 
             ssh, address, err = self._ssh_from_valuesDict(valuesDict, controller)
@@ -9479,7 +9510,7 @@ class Plugin(indigo.PluginBase):
     def createDrivePools(self, valuesDict, typeId, devId):
         """Discover storage pools on the UNAS and create devices for each."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "drive_api" not in controller:
                 self.logger.error("Cannot discover pools: Drive not connected")
@@ -9523,7 +9554,7 @@ class Plugin(indigo.PluginBase):
         at the top of the storage payload; their `poolId` field links each to
         its parent pool."""
         try:
-            controller_id = int(devId or valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict, devId)
             controller    = self.controllers.get(controller_id)
             if not controller or "drive_api" not in controller:
                 self.logger.error("Cannot discover disks: Drive not connected")
@@ -10056,7 +10087,7 @@ class Plugin(indigo.PluginBase):
         attached to the device you're actually looking at."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this device"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
@@ -10130,7 +10161,7 @@ class Plugin(indigo.PluginBase):
         (3.11.4) at the user's request."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this client"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
@@ -10157,7 +10188,7 @@ class Plugin(indigo.PluginBase):
         dumpNetworkDevicePayload/dumpClientPayload."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this door"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "access_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Access not connected")
@@ -10184,7 +10215,7 @@ class Plugin(indigo.PluginBase):
         dumpDoorPayload/dumpNetworkDevicePayload."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this sensor"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Protect not connected")
@@ -10213,7 +10244,7 @@ class Plugin(indigo.PluginBase):
         does for regular state refreshes."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this port"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
@@ -10245,6 +10276,30 @@ class Plugin(indigo.PluginBase):
                 self.logger.error(traceback.format_exc())
         return valuesDict
 
+    def _log_firewall_overview(self, name, api):
+        """Nothing is picked in the Firewall Policy menu (usually because it is empty): log what the
+        controller actually returns, so it is clear whether there are no policies, only built-in
+        ones, or an answer the plugin doesn't understand."""
+        raw = api._legacy_request("GET", f"/proxy/network/v2/api/site/{api.site}/firewall-policies")
+        if not isinstance(raw, list):
+            self.logger.warning(
+                f"{name}: No policy is selected, and the controller's answer to the firewall-policy request "
+                f"wasn't a list ({type(raw).__name__}): {json.dumps(raw, default=str)[:600]}")
+            return
+        custom = [p for p in raw if isinstance(p, dict) and not p.get("predefined", False)]
+        self.logger.info(
+            f"{name}: No policy is selected. The controller returned {len(raw)} firewall policies: "
+            f"{len(custom)} of your own, {len(raw) - len(custom)} built-in.")
+        first = next((p for p in raw if isinstance(p, dict)), None)
+        if first:
+            self.logger.info(f"{name}: Fields on a policy record: {', '.join(sorted(first.keys()))}")
+        shown = custom[:15] if custom else [p for p in raw if isinstance(p, dict)][:5]
+        self.logger.info(f"{name}: {'Your policies' if custom else 'A sample of the policies returned'}:")
+        for p in shown:
+            self.logger.info(
+                f"    {p.get('_id')} | {p.get('name')} | enabled={p.get('enabled')} | index={p.get('index')} "
+                f"| predefined={p.get('predefined')} | origin={p.get('origin')}")
+
     def dumpFirewallPolicyPayload(self, valuesDict, typeId, devId):
         """Diagnostic button: fetch this policy's current raw payload and
         log it in full. Same pattern as dumpDoorPayload - the v2 API has
@@ -10253,12 +10308,15 @@ class Plugin(indigo.PluginBase):
         themselves do."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this policy"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
                 return valuesDict
             policy_id = valuesDict.get("policyId", "")
+            if str(policy_id or "") in ("", LIST_ID_NONE):
+                self._log_firewall_overview(name, controller["network_api"])
+                return valuesDict
             self.logger.info(f"{name}: Fetching current policy payload…")
             policies = controller["network_api"].get_firewall_policies()
             policy = next((p for p in policies if p.get("_id") == policy_id), None)
@@ -10283,7 +10341,7 @@ class Plugin(indigo.PluginBase):
         belongs, regardless of debug mode."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this Matter node"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
@@ -10313,7 +10371,7 @@ class Plugin(indigo.PluginBase):
         payload and log it in full."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this border router"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
@@ -10340,12 +10398,16 @@ class Plugin(indigo.PluginBase):
         log it in full. Same pattern as dumpFirewallPolicyPayload."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this route"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
                 return valuesDict
             route_id = valuesDict.get("routeId", "")
+            if str(route_id or "") in ("", LIST_ID_NONE):
+                self.logger.warning(f"{name}: No traffic route is selected - pick one first "
+                                    f"(if the list says none found, check the controller above it).")
+                return valuesDict
             self.logger.info(f"{name}: Fetching current route payload…")
             routes = controller["network_api"].get_traffic_routes()
             route = next((r for r in routes if r.get("_id") == route_id), None)
@@ -10367,12 +10429,16 @@ class Plugin(indigo.PluginBase):
         payload and log it in full."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this rule"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
                 return valuesDict
             forward_id = valuesDict.get("forwardId", "")
+            if str(forward_id or "") in ("", LIST_ID_NONE):
+                self.logger.warning(f"{name}: No port forward rule is selected - pick one first "
+                                    f"(if the list says none found, check the controller above it).")
+                return valuesDict
             self.logger.info(f"{name}: Fetching current rule payload…")
             forwards = controller["network_api"].get_port_forwards()
             fwd = next((f for f in forwards if f.get("_id") == forward_id), None)
@@ -10396,7 +10462,7 @@ class Plugin(indigo.PluginBase):
         isn't where a WiFi password belongs."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this WLAN"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
@@ -10436,7 +10502,7 @@ class Plugin(indigo.PluginBase):
         as counts only - large, and not relevant to this specific gap."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this alarm profile"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Protect not connected")
@@ -10482,7 +10548,7 @@ class Plugin(indigo.PluginBase):
         type)."""
         try:
             name = indigo.devices[devId].name if devId in indigo.devices else "this package camera"
-            controller_id = int(valuesDict.get("controllerId", 0))
+            controller_id = self._dialog_controller_id(valuesDict)
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Protect not connected")

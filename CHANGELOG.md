@@ -4,6 +4,35 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.33] - Dialogs fall back to the only controller; the firewall policy list and its Dump button say what the controller returned
+
+Reported by a user (issue #10) with a single UniFi Cloud Gateway Fiber: creating a Firewall Policy
+device showed "(none found - pick the controller above first)" with the controller already
+selected, and the Dump Device Payload button then reported "Policy not found (policyId=none)".
+
+- **Dialogs no longer depend on the controller menu having been touched.** A menu with a single
+  entry is *shown* as selected, but nothing is stored unless the user changes it, and with one
+  controller there is nothing to change it to. Every list and "Dump Device Payload" button that read
+  the controller from the dialog saw a blank value. They now go through one helper that falls back to
+  the only controller when the dialog's value is blank (an explicit choice, or the device id an action
+  dialog passes, still wins; with several controllers nothing is guessed). Saving a device dialog also
+  stores the only controller, so the saved device is never left without one.
+- **The Firewall Policy list now says what it found.** In the debug log it records how many policies
+  the controller returned and how many are your own, or why it asked no one. Previously a failed
+  request was only logged if the old "debug mode" was on, so with the log file at DEBUG it said nothing.
+- **Dump Device Payload with nothing selected now explains itself.** Instead of "Policy not found
+  (policyId=none)", it logs what the controller returned: how many firewall policies, how many are
+  your own, the field names on a record, and each of your policies with its id, name, index and
+  enabled state. If there are none of your own it shows a sample of what did come back, and if the
+  answer isn't a list at all it shows what it was. The Port Forward and Traffic Route buttons now say
+  "pick one first" in the same situation.
+- **Not yet known:** whether the controller in issue #10 returns any of the user's policies at all.
+  The first change is a real fix for single-controller users; the second and third exist so that, if
+  the list is still empty, the log shows exactly why.
+- Tests: 174 pass (153 from 3.12.32 + 21 new). Run against the 3.12.32 code, 15 of the 21 new tests
+  fail; the other 6 check behaviour that must not change (a chosen controller is never overridden,
+  the controller dialog is untouched, a selected policy still dumps, an unknown one still says so).
+
 ## [3.12.32] - A gateway can no longer be disabled from Indigo; the RTSP sync no longer trips Protect's rate limit; the debug dump shows every field of a device
 
 - **A gateway can no longer be disabled from Indigo.** Turning a network device Off in Indigo
