@@ -21,12 +21,11 @@ use (opt-in), #9 read-only mode (opt-in) - plus an automatic read-only sync of t
 from Protect, and a state-list refresh so a device whose cached state list is stale logs one
 warning instead of an error per state per refresh.
 
-## Planned (requested in issue #11): new-client alerts and a quarantine folder
+## Done in 3.12.35 (requested in issue #11): new-client alerts and a quarantine folder
 
-- A **Client: New Client Seen** trigger for a MAC that has no Indigo device yet (for example someone joining
-  the guest Wi-Fi), exposing the name, MAC, IP, network/SSID and vendor, with an optional network filter.
-- A separate **folder for auto-created clients** on the controller, so new arrivals can be held apart (a
-  "Quarantine" folder) until they are reviewed.
+A **Client: New Client Seen** trigger (details in `newClient*` states on the controller device, with network,
+guest, scope and private-MAC filters) and a separate **folder for auto-created clients**. Also from the same
+report: the device-creating dialog buttons now run in the background so Indigo's dialog never times out.
 
 ## Planned (requested in issue #11): networks and VLANs
 
@@ -41,20 +40,13 @@ disabled (which can only then have been set in the UniFi UI or app). It delibera
 change the controller by itself. An opt-in "re-enable my gateway automatically" setting is
 possible if the warning ever proves not to be enough.
 
-## Planned (owner noticed): a switch's device shows few details
+## Done in 3.12.34 (owner noticed): a switch's device shows few details
 
-A UniFi Network device shows only what its type reports, from one shared list of states: access
-points get client counts, channels and satisfaction; the LTE unit gets the cellular states; a
-switch gets status, model, firmware, address, uptime, CPU, memory, LED, update-available, port
-count and total PoE draw. The rest (client counts, channels, cellular, temperature on a model
-with no sensor) stay at 0 or blank, which makes a switch look empty. The per-port details live on
-the separate Port devices (Discover ports), not on the switch.
-
-To do: capture a real switch payload with the debug log (3.12.32 now dumps all of it, where it
-used to be cut off inside the port list), then choose which fields are worth turning into
-switch-only states - candidates include uplink port and speed, connected-client count, PoE budget
-and percentage used, ports up, temperature where reported, serial number, last seen and adopted
-time. Also consider hiding the AP and cellular states on devices that can never fill them.
+A switch now reports client counts, satisfaction, temperature, fan level, overheating, PoE budget and percentage
+used, and ports up; every network device except the gateway reports its uplink (device, port, speed, media, up)
+and serial number. Nothing was removed, so the AP and cellular states are still present on devices that never
+fill them: states belong to a device type in Indigo, so hiding them per device would need per-model state lists
+and would break anything that refers to them.
 
 ## Planned (owner's request): start RTSP streams automatically for new cameras
 

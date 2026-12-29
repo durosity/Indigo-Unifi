@@ -164,6 +164,13 @@
 			<Field id="autoCreateClients" type="checkbox" defaultValue="false" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>Auto-create on connect:</Label>
 			</Field>
+			<Field id="autoCreateFolderId" type="menu" defaultValue="same" visibleBindingId="autoCreateClients" visibleBindingValue="true">
+				<Label>Put auto-created clients in:</Label>
+				<List class="self" method="getAutoCreateFolderList"/>
+			</Field>
+			<Field id="autoCreateFolderHelp" type="label" fontSize="small" fontColor="darkgray" visibleBindingId="autoCreateClients" visibleBindingValue="true">
+				<Label>Pick a folder such as "Quarantine" to keep newly arrived devices apart from the ones you have reviewed.</Label>
+			</Field>
 			<Field id="autoCreateSkipRandomized" type="checkbox" defaultValue="true" visibleBindingId="autoCreateClients" visibleBindingValue="true">
 				<Label>Skip randomised/private MACs:</Label>
 				<Description>Phones and some other devices rotate a private MAC address for privacy - each rotation looks like a brand-new client to UniFi. Leave this ticked to avoid a constantly growing pile of devices for what's really the same phone. Named/fixed-IP clients are unaffected by this since they don't use a rotating MAC in the first place.</Description>
@@ -310,6 +317,46 @@
 				<ValueType>Boolean</ValueType>
 				<TriggerLabel>UniFi OS Update Available</TriggerLabel>
 				<ControlPageLabel>Update Available</ControlPageLabel>
+			</State>
+			<State id="newClientName">
+				<ValueType>String</ValueType>
+				<TriggerLabel>New Client: Name</TriggerLabel>
+				<ControlPageLabel>New Client</ControlPageLabel>
+			</State>
+			<State id="newClientMac">
+				<ValueType>String</ValueType>
+				<TriggerLabel>New Client: MAC</TriggerLabel>
+				<ControlPageLabel>New Client MAC</ControlPageLabel>
+			</State>
+			<State id="newClientIp">
+				<ValueType>String</ValueType>
+				<TriggerLabel>New Client: IP Address</TriggerLabel>
+				<ControlPageLabel>New Client IP</ControlPageLabel>
+			</State>
+			<State id="newClientNetwork">
+				<ValueType>String</ValueType>
+				<TriggerLabel>New Client: Network (SSID)</TriggerLabel>
+				<ControlPageLabel>New Client Network</ControlPageLabel>
+			</State>
+			<State id="newClientVendor">
+				<ValueType>String</ValueType>
+				<TriggerLabel>New Client: Vendor</TriggerLabel>
+				<ControlPageLabel>New Client Vendor</ControlPageLabel>
+			</State>
+			<State id="newClientTime">
+				<ValueType>String</ValueType>
+				<TriggerLabel>New Client: Time Seen</TriggerLabel>
+				<ControlPageLabel>New Client Time</ControlPageLabel>
+			</State>
+			<State id="newClientIsGuest">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>New Client: Is Guest</TriggerLabel>
+				<ControlPageLabel>New Client Guest</ControlPageLabel>
+			</State>
+			<State id="newClientIsNew">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>New Client: New To The Network</TriggerLabel>
+				<ControlPageLabel>New Client Is New</ControlPageLabel>
 			</State>
 		</States>
 		<UiDisplayStateId>status</UiDisplayStateId>

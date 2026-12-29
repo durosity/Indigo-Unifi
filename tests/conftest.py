@@ -131,4 +131,6 @@ def env():
     p.logger = _Logger()
     p.controllers = {}
     p._warned_missing_folders = set()
+    p._background_buttons = False        # dialog buttons run inline in tests (test_background_buttons turns it on)
+    p.deleted_clients = set()
     return p, fake

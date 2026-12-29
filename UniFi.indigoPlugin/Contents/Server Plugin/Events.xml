@@ -549,6 +549,37 @@
 	</Event>
 
 	<!-- ==================== CONTROLLER-WIDE EVENTS ==================== -->
+	<!-- Client: New Client Seen (3.12.35) - a client with no Indigo device has connected. The details are put in the
+	     controller device's "New Client" states just before this fires; alerts are spaced about a second apart. -->
+	<Event id="newClientSeen">
+		<Name>Client: New Client Seen</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Controller:</Label>
+				<List class="self" filter="" method="getControllerList"/>
+			</Field>
+			<Field id="scope" type="menu" defaultValue="new">
+				<Label>Report:</Label>
+				<List>
+					<Option value="new">Only devices new to the network</Option>
+					<Option value="any">Any device without an Indigo device</Option>
+				</List>
+			</Field>
+			<Field id="network" type="textfield">
+				<Label>Only on this network or SSID:</Label>
+			</Field>
+			<Field id="guestOnly" type="checkbox" defaultValue="false">
+				<Label>Guests only:</Label>
+			</Field>
+			<Field id="ignoreRandomised" type="checkbox" defaultValue="false">
+				<Label>Ignore private (randomised) MACs:</Label>
+			</Field>
+			<Field id="newClientHelp" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Fires when a client with no Indigo device connects, once per client each time the plugin runs. "New to the network" means the controller first saw it within the last 15 minutes. Leave the network box empty for any network, or type part of an SSID or network name (e.g. Guest). The device's name, MAC, IP, network, vendor and time are in the controller device's "New Client" states - insert them in your action with the device-state picker.</Label>
+			</Field>
+		</ConfigUI>
+	</Event>
+
 	<Event id="controllerUpdateAvailable">
 		<Name>Controller: UniFi OS Update Available</Name>
 		<ConfigUI>

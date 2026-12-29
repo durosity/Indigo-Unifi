@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.34
+# Version: 3.12.35
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -15,6 +15,7 @@
 import indigo
 
 import base64
+import functools
 import ipaddress
 import json
 import logging
@@ -40,7 +41,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.34"
+PLUGIN_VERSION       = "3.12.35"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -148,11 +149,42 @@ def redact_payload(obj, _key=""):
     return obj
 
 
+def _prop_true(value):
+    """An Indigo checkbox value (True, "true", "1" ...) as a bool."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
+
+
+def background_button(fn):
+    """Run a config-dialog button's work on a worker thread.
+
+    Indigo's dialog waits for a button's callback and gives up after a while ("timeout waiting for plugin
+    response ... UiAction"); creating a few dozen devices takes longer than that. The dialog now gets its
+    answer at once, and the result is reported in the Event Log when the work finishes."""
+    @functools.wraps(fn)
+    def wrapper(self, valuesDict, typeId, devId):
+        if not getattr(self, "_background_buttons", True):
+            return fn(self, valuesDict, typeId, devId)
+        return self._run_button_in_background(fn, valuesDict, typeId, devId)
+    return wrapper
+
+
 # States kept out of the SQL Logger by default (comma list, as sharedProps["sqlLoggerIgnoreStates"]):
 # counters that change all day would otherwise add a history row every refresh.
 SQL_IGNORE = {
     "firewallPolicy": "hits,hitsSinceLastCheck,lastHit,lastHitEpoch",
+    "unifiController": "newClientName,newClientMac,newClientIp,newClientNetwork,newClientVendor,"
+                       "newClientTime,newClientIsGuest,newClientIsNew",
 }
+
+# "Client: New Client Seen". A client with no Indigo device that connects is reported through states on the
+# controller device, and alerts are spaced NEW_CLIENT_SPACING_SEC apart so that a trigger's action reads the
+# states of its own client. A client the controller first saw within NEW_CLIENT_RECENT_SEC is "new to the network".
+NEW_CLIENT_SPACING_SEC  = 1.5
+NEW_CLIENT_RECENT_SEC   = 900
+NEW_CLIENT_CONNECT_KEYS = frozenset({"EVT_WU_Connected", "EVT_WG_Connected", "EVT_LU_Connected", "EVT_LG_Connected"})
+NEW_CLIENT_GUEST_KEYS   = frozenset({"EVT_WG_Connected", "EVT_LG_Connected"})
 
 # If a service (Protect, Access) or a whole controller (UNAS, or the main
 # controller after an unexpected error) isn't answering when it starts, keep
@@ -3344,6 +3376,8 @@ class Plugin(indigo.PluginBase):
 
     def shutdown(self):
         self.logger.info("Shutting down UniFi Plugin")
+        for t in list(self.__dict__.get("_new_client_timers", ())):
+            t.cancel()
         self.stop_polling = True
         if self.polling_thread:
             self.polling_thread.join(timeout=5)
@@ -5901,6 +5935,7 @@ class Plugin(indigo.PluginBase):
                         # reconnect/resubscribe too, and not disconnect,
                         # which would create a device for something
                         # that's already left).
+                        self._announce_new_client(controller_id, mac, client_data=c)
                         self._maybe_auto_create_client(controller_id, c, mac)
 
             elif msg_type in ("device-port:update", "device-port:sync"):
@@ -5952,6 +5987,13 @@ class Plugin(indigo.PluginBase):
 
         if self._debug and key and key not in _KNOWN_EVENT_KEYS:
             self.logger.debug(f"Unrecognised UniFi event key: {key} ({msg})")
+
+        if key in NEW_CLIENT_CONNECT_KEYS:
+            try:
+                self._announce_new_client(
+                    controller_id, event.get("user") or event.get("guest") or event.get("client"), event=event)
+            except Exception as e:
+                self.logger.debug(f"New-client check failed: {e}")
 
         event_states = [
             {"key": "lastEventKey",     "value": key},
@@ -9220,6 +9262,7 @@ class Plugin(indigo.PluginBase):
             self.logger.error(f"Could not create device '{final_name}' ({type_id}): {e}")
             return None
 
+    @background_button
     def createCameraDevices(self, valuesDict, typeId, devId):
         """Discover cameras and create devices. Also runs Package Camera
         discovery (createPackageCameraDevices) as a natural continuation
@@ -9262,6 +9305,7 @@ class Plugin(indigo.PluginBase):
         self.createPackageCameraDevices(valuesDict, "protectPackageCamera", controller_id)
         return valuesDict
 
+    @background_button
     def createSensorDevices(self, valuesDict, typeId, devId):
         try:
             controller_id = self._dialog_controller_id(valuesDict, devId)
@@ -9292,6 +9336,7 @@ class Plugin(indigo.PluginBase):
             self._set_create_message(valuesDict, f"Error creating sensors: {e}")
         return valuesDict
 
+    @background_button
     def createNetworkDevices(self, valuesDict, typeId, devId):
         try:
             controller_id = self._dialog_controller_id(valuesDict, devId)
@@ -9588,6 +9633,7 @@ class Plugin(indigo.PluginBase):
             self.logger.error(f"Error discovering package cameras: {e}")
         return valuesDict
 
+    @background_button
     def createPortDevices(self, valuesDict, typeId, devId):
         """Create devices for ports of a switch."""
         try:
@@ -9635,6 +9681,7 @@ class Plugin(indigo.PluginBase):
             self.logger.error(f"Error discovering ports: {e}")
         return valuesDict
 
+    @background_button
     def createAccessDoors(self, valuesDict, typeId, devId):
         try:
             controller_id = self._dialog_controller_id(valuesDict, devId)
@@ -9674,6 +9721,7 @@ class Plugin(indigo.PluginBase):
             self._set_create_message(valuesDict, f"Error creating doors: {e}")
         return valuesDict
 
+    @background_button
     def createFanDevice(self, valuesDict, typeId, devId):
         try:
             controller_id = self._dialog_controller_id(valuesDict, devId)
@@ -9875,6 +9923,7 @@ class Plugin(indigo.PluginBase):
                 except Exception: pass
         return valuesDict
 
+    @background_button
     def createDrivePools(self, valuesDict, typeId, devId):
         """Discover storage pools on the UNAS and create devices for each."""
         try:
@@ -9917,6 +9966,7 @@ class Plugin(indigo.PluginBase):
                 self.logger.error(traceback.format_exc())
         return valuesDict
 
+    @background_button
     def createDriveDisks(self, valuesDict, typeId, devId):
         """Discover all physical disks and create devices for each. Disks live
         at the top of the storage payload; their `poolId` field links each to
@@ -12176,6 +12226,130 @@ class Plugin(indigo.PluginBase):
                 created += 1
         self.logger.info(f"Client discovery: {created} created, {skipped} skipped (previously deleted)")
 
+    def _run_button_in_background(self, fn, valuesDict, typeId, devId):
+        busy = self.__dict__.setdefault("_buttons_running", set())
+        label = re.sub(r"(?<!^)(?=[A-Z])", " ", fn.__name__).capitalize()
+        if fn.__name__ in busy:
+            self.logger.warning(f"{label} is already running - wait for it to finish")
+            self._set_create_message(valuesDict, f"{label} is already running - see the Event Log.")
+            return valuesDict
+        busy.add(fn.__name__)
+        snapshot = dict(valuesDict)
+
+        def work():
+            started = time.monotonic()
+            try:
+                fn(self, snapshot, typeId, devId)
+            except Exception as e:
+                self.logger.error(f"{label}: {e}")
+            finally:
+                busy.discard(fn.__name__)
+                self.logger.info(f"{label}: finished in {time.monotonic() - started:.1f} s")
+
+        threading.Thread(target=work, name=f"unifi-button-{fn.__name__}", daemon=True).start()
+        self._set_create_message(valuesDict, f"{label} is running in the background - progress and results are in the Event Log.")
+        return valuesDict
+
+    def getAutoCreateFolderList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Folders for auto-created clients: the controller's "Create in folder" unless one is chosen here."""
+        out = [("same", "(same as Create in folder)"), ("0", "(top level)")]
+        for f in sorted(indigo.devices.folders, key=lambda f: f.name.lower()):
+            out.append((str(f.id), f.name))
+        return out
+
+    def _auto_create_folder(self, controller_id):
+        """Folder id for a client the plugin auto-creates: the controller's own choice for these (a
+        "Quarantine" folder, say), else the general "Create in folder"."""
+        try:
+            raw = indigo.devices[int(controller_id)].pluginProps.get("autoCreateFolderId", "same")
+        except Exception:
+            raw = "same"
+        if raw in (None, "", "same"):
+            return self._folder_for(None, controller_id)
+        return self._resolve_device_folder(raw)
+
+    # --- Client: New Client Seen -------------------------------------------------------------
+
+    def _announce_new_client(self, controller_id, mac, event=None, client_data=None):
+        """A client with no Indigo device has connected: report it (once per client per run), through
+        states on the controller device and the "Client: New Client Seen" trigger, spaced out."""
+        controller = self.controllers.get(controller_id)
+        mac = str(mac or "").lower()
+        if not controller or not mac or mac in controller.get("clients", {}) or mac in self.deleted_clients:
+            return
+        announced = self.__dict__.setdefault("_announced_clients", set())
+        if (controller_id, mac) in announced:
+            return
+        announced.add((controller_id, mac))
+        now = time.monotonic()
+        start = max(now, self.__dict__.get("_new_client_next_at", 0.0))
+        self._new_client_next_at = start + NEW_CLIENT_SPACING_SEC
+        timer = threading.Timer(max(0.0, start - now), self._deliver_new_client, args=(controller_id, mac, event, client_data))
+        timer.daemon = True
+        self.__dict__.setdefault("_new_client_timers", set()).add(timer)
+        timer.start()
+
+    def _deliver_new_client(self, controller_id, mac, event, client_data):
+        try:
+            controller = self.controllers.get(controller_id)
+            cdev = controller.get("device") if controller else None
+            if cdev is None:
+                return
+            record = {}
+            api = controller.get("network_api")
+            if api:
+                try:
+                    record = api.get_client(mac) or {}
+                except Exception:
+                    record = {}
+            data = dict(client_data or {})
+            data.update(record)                                   # the full record wins over a partial message
+            ev = event or {}
+            is_guest = bool(data.get("is_guest")) or str(ev.get("key", "")) in NEW_CLIENT_GUEST_KEYS
+            ssid = str(ev.get("ssid") or data.get("essid") or "")
+            netname = str(data.get("network") or data.get("last_connection_network_name") or "")
+            name = data.get("name") or data.get("hostname") or ev.get("hostname") or data.get("oui") or mac
+            # Brand new to the network = first seen by the controller moments ago. If that can't be told
+            # (no first_seen), it is reported as new rather than silently dropped.
+            try:
+                is_new = (time.time() - int(data["first_seen"])) <= NEW_CLIENT_RECENT_SEC
+            except (KeyError, TypeError, ValueError):
+                is_new = True
+            states = [
+                {"key": "newClientName",    "value": str(name)},
+                {"key": "newClientMac",     "value": mac},
+                {"key": "newClientIp",      "value": str(data.get("ip") or data.get("last_ip") or "")},
+                {"key": "newClientNetwork", "value": ssid or netname},
+                {"key": "newClientVendor",  "value": str(data.get("oui") or "")},
+                {"key": "newClientTime",    "value": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                {"key": "newClientIsGuest", "value": is_guest},
+                {"key": "newClientIsNew",   "value": is_new},
+            ]
+            self._apply_device_states(cdev, states)
+            haystack = f"{ssid} {netname}".lower()
+            self._fire_trigger("newClientSeen", cdev,
+                               predicate=lambda t: self._new_client_matches(t, haystack, is_guest, is_new, mac))
+        except Exception as e:
+            self.logger.debug(f"New-client alert failed: {e}")
+        finally:
+            for t in list(self.__dict__.get("_new_client_timers", ())):
+                if not t.is_alive():
+                    self._new_client_timers.discard(t)
+
+    @staticmethod
+    def _new_client_matches(trigger, haystack, is_guest, is_new, mac):
+        """Whether one "New Client Seen" trigger wants this client (its network filter, guest-only,
+        scope and private-MAC settings)."""
+        props = trigger.pluginProps
+        if str(props.get("scope", "new")) != "any" and not is_new:
+            return False
+        if _prop_true(props.get("guestOnly", False)) and not is_guest:
+            return False
+        if _prop_true(props.get("ignoreRandomised", False)) and _mac_is_randomised(mac):
+            return False
+        wanted = str(props.get("network", "") or "").strip().lower()
+        return not wanted or wanted in haystack
+
     def _maybe_auto_create_client(self, controller_id, client_data, mac):
         """Called on every sta:connect for a MAC with no existing device.
         Only actually creates one if the controller's own "Auto-create on
@@ -12191,7 +12365,7 @@ class Plugin(indigo.PluginBase):
             return
         if ctrl_dev.pluginProps.get("autoCreateSkipRandomized", True) and _mac_is_randomised(mac):
             return
-        new_dev = self._create_client_device(controller_id, client_data)
+        new_dev = self._create_client_device(controller_id, client_data, folder=self._auto_create_folder(controller_id))
         if new_dev:
             self.logger.info(f"Auto-created client device: {new_dev.name}")
             # sta:connect's own payload can be partial - refresh from a
@@ -12200,7 +12374,7 @@ class Plugin(indigo.PluginBase):
             # than waiting for the next periodic refresh.
             self._update_client_states(controller_id, mac)
 
-    def _create_client_device(self, controller_id, client_data):
+    def _create_client_device(self, controller_id, client_data, folder=None):
         """Create a clientDevice from a client data dict (same shape
         whether it came from a REST listing or a sta:connect WS message).
         Shared by bulk discovery (_discover_clients) and auto-create-on-
@@ -12216,7 +12390,7 @@ class Plugin(indigo.PluginBase):
             "clientName":   name,
         }
         new_dev = self._create_or_skip(f"{name} (UniFi Client)", "clientDevice", props,
-                                       folder=self._folder_for(None, controller_id))
+                                       folder=self._folder_for(None, controller_id) if folder is None else folder)
         if new_dev:
             controller = self.controllers.get(controller_id)
             if controller is not None and mac:

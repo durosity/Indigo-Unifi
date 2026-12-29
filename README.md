@@ -193,7 +193,8 @@ directly to that port with Bearer auth.
 - **Sensor**: motion, contact opened, contact closed, alarm triggered
 - **Network device**: came online, went offline
 - **Port**: link up, link down, PoE enabled, PoE disabled
-- **Client**: connected, disconnected, blocked, unblocked
+- **Client**: connected, disconnected, blocked, unblocked; **New Client Seen** (a client with no Indigo device
+  connects; see below)
 - **Door**: locked, unlocked
 - **Firewall policy**: was hit (for one policy or any, with a minimum number of new hits; checked
   about once a minute)
@@ -249,6 +250,17 @@ routes, port forwards, WLANs, PoE/port and device control, client purge). Protec
 Drive keep working as normal - door unlocks, camera controls, RTSP streams and UNAS fan control.
 
 ---
+
+### New-client alerts
+
+To be told when an unknown device joins (the guest Wi-Fi, say), make a trigger **Client: New Client Seen**. Choose
+whether it should report only devices **new to the network** or any device without an Indigo device, and
+optionally a network/SSID (part of the name is enough), guests only, and ignoring private (randomised) MACs.
+When it fires, the device's details are in the **controller device's** states `newClientName`, `newClientMac`,
+`newClientIp`, `newClientNetwork`, `newClientVendor`, `newClientTime`, `newClientIsGuest` and `newClientIsNew`: put
+them in your action (a Pushover message, for instance) with the device-state picker. To hold new arrivals apart
+until you have reviewed them, tick **Auto-create on connect** on the controller and choose a folder (such as
+"Quarantine") under **Put auto-created clients in**.
 
 ## Sharing logs and dumps safely
 

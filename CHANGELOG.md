@@ -4,6 +4,35 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.35] - New-client alerts, a folder for auto-created clients, and dialog buttons that don't time out
+
+All three come from one user's requests (issue #11).
+
+- **New trigger: Client: New Client Seen.** A client with no Indigo device - someone joining the guest Wi-Fi,
+  say - used to be invisible to automations, and an Indigo trigger cannot carry details. When one connects
+  the plugin now writes its details to new **New Client** states on the controller device (`newClientName`,
+  `newClientMac`, `newClientIp`, `newClientNetwork` (the SSID), `newClientVendor`, `newClientTime`,
+  `newClientIsGuest`, `newClientIsNew`) and then fires the trigger, so an action - a Pushover message, say -
+  inserts them with Indigo's ordinary device-state picker. Each trigger chooses: **Only devices new to the
+  network** (the controller first saw them within the last 15 minutes; the default) or **any device without an
+  Indigo device**; an optional network or SSID filter (part of the name, e.g. "Guest"); guests only; and
+  ignore private (randomised) MACs. A client is reported once per run, seen either from the connect event or
+  the connect message, whichever arrives first; a device you deleted is not reported again. Alerts are spaced
+  1.5 seconds apart so each trigger's action reads its own client's states. If the controller cannot say when
+  a client was first seen, it is reported as new rather than dropped. The new states are kept out of the SQL
+  Logger by default.
+- **A folder for auto-created clients.** The controller's dialog gains "Put auto-created clients in:", shown
+  with "Auto-create on connect": "(same as Create in folder)" (the default, so nothing moves), "(top level)",
+  or any device folder - a "Quarantine" folder, for instance. Bulk discovery ("Create All Clients") still uses
+  "Create in folder".
+- **Dialog buttons that create devices no longer make Indigo wait.** "Create All Port Devices" ran for about
+  20 seconds on a 5-port switch, and Indigo's dialog gave up first ("timeout waiting for plugin response
+  ... UiAction", then "received unexpected packet response"). The eight buttons that create devices (cameras,
+  sensors, network devices, doors, ports, UNAS pools, disks and fan) now hand the work to a background
+  thread: the dialog answers at once ("running in the background"), the result is logged as before, and a
+  closing line says how long it took. A second click while one is running is refused with a warning.
+- Tests: 338 pass (298 from 3.12.34 + 40 new). Not one of the new tests can run on the 3.12.34 code.
+
 ## [3.12.34] - Secrets hidden in diagnostic dumps; port devices fixed; switch details; policy devices stay current
 
 Requested while testing 3.12.33 against a real policy ("add the hits options"). The Firewall Policy
