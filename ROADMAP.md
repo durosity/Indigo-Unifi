@@ -21,6 +21,19 @@ use (opt-in), #9 read-only mode (opt-in) - plus an automatic read-only sync of t
 from Protect, and a state-list refresh so a device whose cached state list is stale logs one
 warning instead of an error per state per refresh.
 
+## Planned (requested in issue #11): new-client alerts and a quarantine folder
+
+- A **Client: New Client Seen** trigger for a MAC that has no Indigo device yet (for example someone joining
+  the guest Wi-Fi), exposing the name, MAC, IP, network/SSID and vendor, with an optional network filter.
+- A separate **folder for auto-created clients** on the controller, so new arrivals can be held apart (a
+  "Quarantine" folder) until they are reviewed.
+
+## Planned (requested in issue #11): networks and VLANs
+
+A read-only **Network** device (one per VLAN/network, including the VPN networks): name, VLAN id, purpose,
+subnet, enabled, DHCP, and a client count. The controller's network list is already fetched by the API layer;
+nothing uses it yet.
+
 ## Idea: re-enable a disabled gateway automatically
 
 3.12.32 refuses to disable a gateway from Indigo and warns once if the controller reports one as

@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.33
+# Version: 3.12.34
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -15,6 +15,7 @@
 import indigo
 
 import base64
+import ipaddress
 import json
 import logging
 import os
@@ -39,7 +40,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.33"
+PLUGIN_VERSION       = "3.12.34"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -95,6 +96,63 @@ RTSP_SYNC_MAX_RETRIES        = 3
 # The plugin never disables one: it is the router, and a disabled gateway is drawn greyed
 # out in UniFi Network. See Plugin._refuse_to_disable_gateway.
 GATEWAY_DEVICE_TYPES         = frozenset({"udm", "ugw", "uxg", "ucg"})
+
+# Firewall policy / traffic route / port forward devices are refreshed from the controller this
+# often (one request per kind, shared by every device of that kind), so hit counts, and changes
+# made in the UniFi app, show up without restarting the plugin.
+POLICY_REFRESH_SEC           = 60
+
+# Keys whose values must never reach a log file or a pasted bug report: device authentication and
+# signing keys, Wi-Fi passphrases, passwords, tokens, pairing codes, private/pre-shared keys.
+_SECRET_KEY_RE = re.compile(
+    r"(authkey|vwirekey|passphrase|password|passwd|psk|secret|token|api[_-]?key|private[_-]?key|"
+    r"credentials?$|hostkey|ssh_key|setup_code|(^|_)key$)", re.I)
+_RTSP_URL_RE = re.compile(r"^rtsps?://", re.I)
+
+
+def _is_public_ip(value):
+    """True for a globally routable IPv4/IPv6 address, with or without a /prefix (an interface address such
+    as `2a02:8010:663e::1/64` carries the ISP-assigned prefix, which identifies a home network)."""
+    try:
+        return ipaddress.ip_address(value.strip().split("/")[0].split("%")[0]).is_global
+    except ValueError:
+        return False
+
+
+def redact_payload(obj, _key=""):
+    """A copy of a controller record that is safe to log or to paste into a bug report: secret values
+    (see _SECRET_KEY_RE) become "(redacted)", public IP addresses (under keys such as `ip` or
+    `last_wan_ip`) become "(public IP)", and RTSP stream URLs, which work as a password for the stream,
+    are hidden. Booleans and empty values are left alone (so `x_has_ssh_hostkey: false` still reads),
+    private addresses and MACs are kept because they are what diagnosis needs, and the original is
+    never modified."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if _SECRET_KEY_RE.search(str(k)) and not isinstance(v, bool) and v not in (None, "", [], {}):
+                out[k] = "(redacted)"
+            else:
+                out[k] = redact_payload(v, str(k))
+        return out
+    if isinstance(obj, list):
+        return [redact_payload(x, _key) for x in obj]
+    if isinstance(obj, str):
+        if _RTSP_URL_RE.match(obj):
+            return "rtsp://(redacted)"
+        tokens = re.split(r"[_\-\s]+", _key.lower())
+        ip_key = "ip" in tokens or _key.lower().endswith("ip") or any(re.fullmatch(r"ipv?[46]s?|ips", t) for t in tokens)
+        # IPv4 only under an IP-named key (a firmware version like 3.0.0.1 also parses as an address);
+        # anything with a colon that parses as a global IPv6 address is hidden wherever it is.
+        if (ip_key or ":" in obj) and _is_public_ip(obj):
+            return "(public IP)"
+    return obj
+
+
+# States kept out of the SQL Logger by default (comma list, as sharedProps["sqlLoggerIgnoreStates"]):
+# counters that change all day would otherwise add a history row every refresh.
+SQL_IGNORE = {
+    "firewallPolicy": "hits,hitsSinceLastCheck,lastHit,lastHitEpoch",
+}
 
 # If a service (Protect, Access) or a whole controller (UNAS, or the main
 # controller after an unexpected error) isn't answering when it starts, keep
@@ -3420,8 +3478,10 @@ class Plugin(indigo.PluginBase):
         minutes = max(0, int(seconds_remaining) // 60)
         self._apply_device_states(dev, [{"key": key, "value": minutes}])
 
-    def _fire_trigger(self, event_id, device):
-        """Fire any user triggers matching this event/device combination."""
+    def _fire_trigger(self, event_id, device, predicate=None):
+        """Fire any user triggers matching this event/device combination. `predicate`, if given, is
+        called with each otherwise-matching trigger and may veto it (for a trigger setting such as
+        a minimum count)."""
         for trigger in indigo.triggers.iter("self"):
             if trigger.pluginTypeId != event_id:
                 continue
@@ -3436,6 +3496,8 @@ class Plugin(indigo.PluginBase):
             # "any" = "Any device" ("" too: triggers saved by versions before
             # 3.12.28, whose "Any" option had an empty id, must keep working)
             if device_filter in ("", LIST_ID_ANY) or device_filter == str(device.id):
+                if predicate is not None and not predicate(trigger):
+                    continue
                 if self._debug:
                     self.logger.debug(f"Firing trigger '{trigger.name}' for {device.name}")
                 indigo.trigger.execute(trigger)
@@ -3443,6 +3505,21 @@ class Plugin(indigo.PluginBase):
     # ------------------------------------------------------------------
     # Device lifecycle
     # ------------------------------------------------------------------
+
+    def _set_sql_ignore(self, dev):
+        """Keep this device type's fast-changing counters out of the SQL Logger, unless the user has
+        already chosen what to ignore for the device (never overridden)."""
+        wanted = SQL_IGNORE.get(dev.deviceTypeId)
+        if not wanted:
+            return
+        try:
+            props = dev.sharedProps
+            if props.get("sqlLoggerIgnoreStates"):
+                return
+            props["sqlLoggerIgnoreStates"] = wanted
+            dev.replaceSharedPropsOnServer(props)
+        except Exception as e:
+            self.logger.debug(f"{dev.name}: could not set the SQL Logger ignore list: {e}")
 
     def deviceStartComm(self, dev):
         # Indigo caches each device's actual state list at creation time -
@@ -3462,6 +3539,8 @@ class Plugin(indigo.PluginBase):
         except Exception as e:
             if self._debug:
                 self.logger.debug(f"{dev.name}: stateListOrDisplayStateIdChanged() failed: {e}")
+
+        self._set_sql_ignore(dev)
 
         type_id = dev.deviceTypeId
         if type_id in ("unifiController", "unifiDriveController"):
@@ -4646,7 +4725,17 @@ class Plugin(indigo.PluginBase):
         controller["firewall_policies"][policy_id] = dev.id
         self._update_firewallpolicy_states(cid, policy_id)
 
-    def _update_firewallpolicy_states(self, controller_id, policy_id):
+    @staticmethod
+    def _trigger_min_hits(trigger):
+        """The "minimum new hits" setting of a Firewall Policy: Was Hit trigger (1 if blank/invalid)."""
+        try:
+            return max(1, int(str(trigger.pluginProps.get("minHits", "1")).strip() or "1"))
+        except (TypeError, ValueError):
+            return 1
+
+    def _update_firewallpolicy_states(self, controller_id, policy_id, policies=None):
+        """Refresh one firewall policy device. `policies` is the controller's policy list when the
+        caller already has it (the periodic refresh fetches it once for every device)."""
         controller = self.controllers.get(controller_id)
         if not controller:
             return
@@ -4657,11 +4746,12 @@ class Plugin(indigo.PluginBase):
         api = controller.get("network_api")
         if not api:
             return
-        try:
-            policies = api.get_firewall_policies()
-        except Exception as e:
-            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
-            return
+        if policies is None:
+            try:
+                policies = api.get_firewall_policies()
+            except Exception as e:
+                self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+                return
         policy = next((p for p in policies if p.get("_id") == policy_id), None)
         if not policy:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: Policy not found (deleted?)"}])
@@ -4670,17 +4760,53 @@ class Plugin(indigo.PluginBase):
         is_enabled = bool(policy.get("enabled", False))
         last_hit_ms = policy.get("last_hit")
         last_hit_str = ""
+        last_hit_epoch = 0
         if last_hit_ms:
             try:
+                last_hit_epoch = int(int(last_hit_ms) / 1000)
                 last_hit_str = datetime.fromtimestamp(int(last_hit_ms) / 1000).strftime("%Y-%m-%d %H:%M:%S")
             except Exception:
-                pass
+                last_hit_epoch = 0
+
+        # Hits since the previous look. The first look after the plugin starts has nothing to compare
+        # with, so it reports 0 rather than everything counted while the plugin was off; a counter that
+        # went down was reset on the controller, so everything it now shows is new.
+        hits = int(policy.get("hits", 0) or 0)
+        seen = controller.setdefault("policy_hits_seen", {})
+        previous = seen.get(policy_id)
+        seen[policy_id] = hits
+        if previous is None:
+            new_hits = 0
+        elif hits >= previous:
+            new_hits = hits - previous
+        else:
+            new_hits = hits
+
+        source = policy.get("source") or {}
+        source_type = str(source.get("matching_target", "") or "")
+        if source_type == "CLIENT":
+            source_count = len(source.get("client_macs") or [])
+        elif source_type == "NETWORK":
+            source_count = len(source.get("network_ids") or [])
+        else:
+            source_count = 0
+        destination_type = str((policy.get("destination") or {}).get("matching_target", "") or "")
 
         states = [
             {"key": "policyName", "value": policy.get("name", "Unknown")},
             {"key": "action",     "value": policy.get("action", "")},
-            {"key": "hits",       "value": int(policy.get("hits", 0))},
+            {"key": "hits",       "value": hits},
+            {"key": "hitsSinceLastCheck", "value": new_hits},
             {"key": "lastHit",    "value": last_hit_str},
+            {"key": "lastHitEpoch", "value": last_hit_epoch},
+            {"key": "policyIndex", "value": int(policy.get("index", 0) or 0)},
+            {"key": "sourceType",  "value": source_type},
+            {"key": "sourceCount", "value": source_count},
+            {"key": "destinationType", "value": destination_type},
+            {"key": "protocol",    "value": str(policy.get("protocol", "") or "")},
+            {"key": "ipVersion",   "value": str(policy.get("ip_version", "") or "")},
+            {"key": "loggingEnabled", "value": bool(policy.get("logging", False))},
+            {"key": "scheduleMode", "value": str((policy.get("schedule") or {}).get("mode", "") or "")},
             {"key": "status",     "value": "enabled" if is_enabled else "disabled"},
             # onOffState is native (type="relay") - uiValue carries the
             # meaningful text, same mechanism used throughout this plugin
@@ -4693,6 +4819,10 @@ class Plugin(indigo.PluginBase):
         except Exception as e:
             if self._debug:
                 self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
+
+        if new_hits > 0:
+            self._fire_trigger("firewallPolicyHit", dev,
+                               predicate=lambda t: new_hits >= self._trigger_min_hits(t))
 
     def _setup_trafficroute_link(self, dev):
         cid, controller = self._get_controller(dev)
@@ -4709,7 +4839,31 @@ class Plugin(indigo.PluginBase):
         controller["traffic_routes"][route_id] = dev.id
         self._update_trafficroute_states(cid, route_id)
 
-    def _update_trafficroute_states(self, controller_id, route_id):
+    @staticmethod
+    def _route_target_type(route):
+        """Who a traffic route applies to, from its `target_devices` (e.g. "ALL_CLIENTS"; several kinds are
+        comma-joined, in the order given, without repeats)."""
+        kinds = []
+        for t in route.get("target_devices") or []:
+            kind = str(t.get("type", "") or "") if isinstance(t, dict) else ""
+            if kind and kind not in kinds:
+                kinds.append(kind)
+        return ",".join(kinds)
+
+    @staticmethod
+    def _route_domains_text(route, limit=10, max_chars=250):
+        """The domains a traffic route matches, as one short string: the first `limit`, then "(+N more)"."""
+        names = []
+        for d in route.get("domains") or []:
+            name = d.get("domain") if isinstance(d, dict) else d
+            if name and str(name).strip():
+                names.append(str(name).strip())
+        text = ", ".join(names[:limit])
+        if len(names) > limit:
+            text += f" (+{len(names) - limit} more)"
+        return text[:max_chars]
+
+    def _update_trafficroute_states(self, controller_id, route_id, routes=None):
         controller = self.controllers.get(controller_id)
         if not controller:
             return
@@ -4720,11 +4874,12 @@ class Plugin(indigo.PluginBase):
         api = controller.get("network_api")
         if not api:
             return
-        try:
-            routes = api.get_traffic_routes()
-        except Exception as e:
-            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
-            return
+        if routes is None:
+            try:
+                routes = api.get_traffic_routes()
+            except Exception as e:
+                self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+                return
         route = next((r for r in routes if r.get("_id") == route_id), None)
         if not route:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: Route not found (deleted?)"}])
@@ -4735,6 +4890,8 @@ class Plugin(indigo.PluginBase):
             {"key": "routeDescription",  "value": route.get("description", "Unknown")},
             {"key": "matchingTarget",    "value": route.get("matching_target", "")},
             {"key": "killSwitchEnabled", "value": bool(route.get("kill_switch_enabled", False))},
+            {"key": "targetType",        "value": self._route_target_type(route)},
+            {"key": "domains",           "value": self._route_domains_text(route)},
             {"key": "status",            "value": "enabled" if is_enabled else "disabled"},
             {"key": "onOffState", "value": is_enabled,
              "uiValue": "Enabled" if is_enabled else "Disabled"},
@@ -4760,7 +4917,7 @@ class Plugin(indigo.PluginBase):
         controller["port_forwards"][forward_id] = dev.id
         self._update_portforward_states(cid, forward_id)
 
-    def _update_portforward_states(self, controller_id, forward_id):
+    def _update_portforward_states(self, controller_id, forward_id, forwards=None):
         controller = self.controllers.get(controller_id)
         if not controller:
             return
@@ -4771,11 +4928,12 @@ class Plugin(indigo.PluginBase):
         api = controller.get("network_api")
         if not api:
             return
-        try:
-            forwards = api.get_port_forwards()
-        except Exception as e:
-            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
-            return
+        if forwards is None:
+            try:
+                forwards = api.get_port_forwards()
+            except Exception as e:
+                self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+                return
         fwd = next((f for f in forwards if f.get("_id") == forward_id), None)
         if not fwd:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: Rule not found (deleted?)"}])
@@ -4788,6 +4946,9 @@ class Plugin(indigo.PluginBase):
             {"key": "destinationPort",  "value": str(fwd.get("dst_port", ""))},
             {"key": "forwardPort",      "value": str(fwd.get("fwd_port", ""))},
             {"key": "protocol",         "value": fwd.get("proto", "")},
+            {"key": "loggingEnabled",   "value": bool(fwd.get("log", False))},
+            {"key": "sourceAddress",    "value": str(fwd.get("src", "") or "")},
+            {"key": "wanInterface",     "value": str(fwd.get("pfwd_interface", "") or "")},
             {"key": "status",           "value": "enabled" if is_enabled else "disabled"},
             {"key": "onOffState", "value": is_enabled,
              "uiValue": "Enabled" if is_enabled else "Disabled"},
@@ -5428,6 +5589,12 @@ class Plugin(indigo.PluginBase):
                 if self._debug:
                     self.logger.debug(f"RTSP URL sync error: {e}")
 
+        # Firewall policy / traffic route / port forward devices (gated by POLICY_REFRESH_SEC inside).
+        try:
+            self._refresh_policy_devices(controller_id, now)
+        except Exception as e:
+            self.logger.debug(f"Policy device refresh error: {e}")
+
         # Aggressive mode short-circuits both intervals to AGGRESSIVE_INTERVAL_SEC
         if controller.get("aggressive"):
             stats_iv  = AGGRESSIVE_INTERVAL_SEC
@@ -5446,6 +5613,38 @@ class Plugin(indigo.PluginBase):
         if do_stats:
             controller["last_stats_at"] = now
             self._refresh_stats(controller_id)
+
+    def _refresh_policy_devices(self, controller_id, now):
+        """Keep firewall policy, traffic route and port forward devices current: hit counts, and
+        enabled/disabled changes made in the UniFi app. Their states used to be written only when
+        the device started or was switched from Indigo, so they went stale. One request per kind,
+        shared by every device of that kind, and nothing at all when there are no such devices."""
+        controller = self.controllers.get(controller_id)
+        api = controller.get("network_api") if controller else None
+        if not api:
+            return
+        if now - controller.get("last_policy_refresh_at", 0) < POLICY_REFRESH_SEC:
+            return
+        kinds = (
+            ("firewall_policies", api.get_firewall_policies, self._update_firewallpolicy_states),
+            ("traffic_routes",    api.get_traffic_routes,    self._update_trafficroute_states),
+            ("port_forwards",     api.get_port_forwards,     self._update_portforward_states),
+        )
+        registered = [k for k in kinds if controller.get(k[0])]
+        if not registered:
+            return
+        controller["last_policy_refresh_at"] = now
+        for key, getter, updater in registered:
+            try:
+                items = getter()
+            except Exception as e:
+                self.logger.debug(f"Refresh of {key.replace('_', ' ')} failed: {e}")
+                continue
+            for item_id in list(controller[key].keys()):
+                try:
+                    updater(controller_id, item_id, items)
+                except Exception as e:
+                    self.logger.debug(f"Refresh of {key.replace('_', ' ')} {item_id} failed: {e}")
 
     def _refresh_stats(self, controller_id):
         """Refresh only the slow-changing stats data (CPU, memory, throughput, drive)."""
@@ -6282,7 +6481,7 @@ class Plugin(indigo.PluginBase):
                 try:
                     self.logger.debug(
                         f"[Access WS event] type={event_type} door_id={door_id}\n"
-                        f"{json.dumps(message, default=str, indent=2)}")
+                        f"{json.dumps(redact_payload(message), default=str, indent=2)}")
                 except Exception:
                     self.logger.debug(f"[Access WS event] type={event_type} (not JSON-serialisable)")
 
@@ -6402,7 +6601,7 @@ class Plugin(indigo.PluginBase):
             if self._debug:
                 try:
                     source = "fresh single-camera GET" if refresh else "bulk list / cached"
-                    cam_dump = json.dumps(camera, default=str, indent=2)
+                    cam_dump = json.dumps(redact_payload(camera), default=str, indent=2)
                     if len(cam_dump) > 4000:
                         cam_dump = cam_dump[:4000] + "\n…(truncated)"
                     self.logger.debug(
@@ -6706,6 +6905,74 @@ class Plugin(indigo.PluginBase):
                 out[key] = value
         return out
 
+    @staticmethod
+    def _switch_states(device, port_table, poe_total, have_temperature):
+        """The states only a switch has (and the generic ones a switch left at 0): client counts,
+        satisfaction, temperature, fan, overheating, PoE budget, ports up."""
+        out = []
+        for key, src in (("connectedClients", "num_sta"), ("userClients", "user-num_sta"),
+                         ("guestClients", "guest-num_sta")):
+            try:
+                if device.get(src) is not None:
+                    out.append({"key": key, "value": int(device[src])})
+            except (ValueError, TypeError):
+                pass
+        try:
+            sat = device.get("satisfaction")
+            if sat is not None and int(sat) >= 0:           # -1 means "no data" (e.g. a Flex Mini)
+                out.append({"key": "satisfaction", "value": int(sat)})
+        except (ValueError, TypeError):
+            pass
+        if not have_temperature and device.get("has_temperature"):
+            try:
+                out.append({"key": "temperature", "value": round(float(device["general_temperature"]), 1)})
+            except (KeyError, ValueError, TypeError):
+                pass
+        try:
+            fan = int(float(device.get("fan_level") or 0))
+        except (ValueError, TypeError):
+            fan = 0
+        out.append({"key": "fanLevel", "value": fan})
+        out.append({"key": "overheating", "value": bool(device.get("overheating", False))})
+        try:
+            budget = round(float(device.get("total_max_power") or 0), 1)
+        except (ValueError, TypeError):
+            budget = 0.0
+        out.append({"key": "poeBudgetWatts", "value": budget})
+        out.append({"key": "poeUsagePercent", "value": round(poe_total / budget * 100, 1) if budget > 0 else 0})
+        out.append({"key": "portsUp", "value": sum(1 for p in port_table if isinstance(p, dict) and p.get("up"))})
+        return out
+
+    def _uplink_states(self, controller, device):
+        """Where a device plugs in: the device and port it connects to, the link speed and type, and
+        whether the link is up. Every network device except the gateway reports this."""
+        uplink = device.get("uplink")
+        if not isinstance(uplink, dict) or not uplink:
+            return []
+        mac = str(uplink.get("uplink_mac", "") or "").lower()
+        # The controller names the device it plugs into; asking Indigo instead only works once that device
+        # has been linked, so the first update after a start used to show a MAC.
+        parent = device.get("parent_device")
+        name = str(uplink.get("uplink_device_name") or (parent.get("name") if isinstance(parent, dict) else "") or "")
+        parent_id = controller.get("network_devices", {}).get(mac) if mac and not name else None
+        if parent_id and parent_id in indigo.devices:
+            name = str(indigo.devices[parent_id].states.get("deviceName", "") or "")
+
+        def number(key):
+            try:
+                return int(float(uplink.get(key) or 0))
+            except (ValueError, TypeError):
+                return 0
+
+        return [
+            {"key": "uplinkDevice",    "value": name or mac},
+            {"key": "uplinkPort",      "value": number("uplink_remote_port")},
+            {"key": "uplinkSpeedMbps", "value": number("speed")},
+            {"key": "uplinkMedia",     "value": str(uplink.get("media", "") or "")},
+            # A device that reports an uplink at all is reaching the controller through it; some omit `up`.
+            {"key": "uplinkUp",        "value": bool(uplink.get("up", True))},
+        ]
+
     def _apply_netdev_state(self, controller_id, mac, device):
         controller = self.controllers.get(controller_id)
         if not controller:
@@ -6726,7 +6993,7 @@ class Plugin(indigo.PluginBase):
         # payload diagnosis this session (cameras, doors, etc).
         if self._debug:
             try:
-                dev_dump = json.dumps(self._summarise_payload(device), default=str, indent=2)
+                dev_dump = json.dumps(self._summarise_payload(redact_payload(device)), default=str, indent=2)
                 if len(dev_dump) > 12000:
                     dev_dump = dev_dump[:12000] + "\n…(truncated)"
                 self.logger.debug(
@@ -6812,9 +7079,11 @@ class Plugin(indigo.PluginBase):
             for p in port_table:
                 try:
                     poe_total += float(p.get("poe_power") or 0)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, AttributeError):     # AttributeError: an entry that isn't a dict
                     pass
             states.append({"key": "poeConsumption", "value": round(poe_total, 2)})
+            states.extend(self._switch_states(device, port_table, poe_total,
+                                              any(s["key"] == "temperature" for s in states)))
         elif device_type == "uap":
             states.append({"key": "connectedClients", "value": int(device.get("num_sta", 0))})
             states.append({"key": "guestClients",     "value": int(device.get("guest-num_sta", 0))})
@@ -6877,6 +7146,15 @@ class Plugin(indigo.PluginBase):
                         states.append({"key": key, "value": round(float(v), 1)})
                     except (ValueError, TypeError):
                         pass
+
+        if device_type != "usw":
+            # A gateway (UDM, Cloud Gateway...) has ports like a switch. An access point also lists its own
+            # Ethernet ports, but it is not somewhere to make Port devices, so it (and the LTE unit) report 0.
+            gateway_ports = device.get("port_table") if str(device_type).lower() in GATEWAY_DEVICE_TYPES else None
+            states.append({"key": "portCount", "value": len(gateway_ports) if isinstance(gateway_ports, list) else 0})
+
+        states.extend(self._uplink_states(controller, device))
+        states.append({"key": "serialNumber", "value": str(device.get("serial", "") or "")})
 
         try:
             self._apply_device_states(dev, states)
@@ -6960,6 +7238,8 @@ class Plugin(indigo.PluginBase):
             {"key": "poeCurrent",  "value": float(port.get("poe_current") or 0)},
             {"key": "rxPackets",   "value": int(port.get("rx_packets") or 0)},
             {"key": "txPackets",   "value": int(port.get("tx_packets") or 0)},
+            {"key": "rxBytes",     "value": int(port.get("rx_bytes") or 0)},      # declared since 3.12.17, never written
+            {"key": "txBytes",     "value": int(port.get("tx_bytes") or 0)},
             # uiValue matches whichever concept this port's control mode
             # actually uses for on/off, rather than a generic on/off that
             # doesn't say if it means "PoE is powered" or "link is up".
@@ -7531,14 +7811,14 @@ class Plugin(indigo.PluginBase):
         # JSON is truncated to ~4 KB per payload to avoid log spam.
         if self._debug:
             try:
-                storage_dump = json.dumps(storage, default=str, indent=2)
+                storage_dump = json.dumps(redact_payload(storage), default=str, indent=2)
                 if len(storage_dump) > 4000:
                     storage_dump = storage_dump[:4000] + "\n…(truncated)"
                 self.logger.debug(f"[Drive raw /storage payload]\n{storage_dump}")
             except Exception:
                 self.logger.debug(f"[Drive raw /storage payload — not JSON-serialisable: {type(storage)}]")
             try:
-                system_dump = json.dumps(system, default=str, indent=2)
+                system_dump = json.dumps(redact_payload(system), default=str, indent=2)
                 if len(system_dump) > 4000:
                     system_dump = system_dump[:4000] + "\n…(truncated)"
                 self.logger.debug(f"[Drive raw /system payload]\n{system_dump}")
@@ -8033,7 +8313,7 @@ class Plugin(indigo.PluginBase):
             # for fan-control endpoints can be diagnosed.
             if self._debug:
                 try:
-                    fan_dump = json.dumps(fan, default=str, indent=2)
+                    fan_dump = json.dumps(redact_payload(fan), default=str, indent=2)
                     if len(fan_dump) > 2000:
                         fan_dump = fan_dump[:2000] + "\n…(truncated)"
                     self.logger.debug(f"[Drive raw /fan-control payload]\n{fan_dump}")
@@ -8376,6 +8656,33 @@ class Plugin(indigo.PluginBase):
         "threadBorderRouter":   ("routerMac",      "Thread border router"),
     }
 
+    def _validate_port_dialog(self, valuesDict):
+        """A hand-made Port device must name its switch and port, and have the switch's MAC stored with it:
+        the runtime links a port by MAC, which only discovery used to record."""
+        errors = indigo.Dict()
+        parent_id = self._dialog_port_parent(valuesDict)
+        try:
+            port = int(valuesDict.get("portNumber") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not parent_id:
+            errors["parentDevice"] = "Pick the switch or gateway this port is on."
+        if port <= 0:
+            errors["portNumber"] = "Pick a port number."
+        mac = ""
+        if parent_id:
+            parent = indigo.devices[parent_id]
+            mac = str(parent.pluginProps.get("deviceMac", "")).lower()
+            if not mac:
+                errors["parentDevice"] = "That device has no MAC address recorded - run Discover Network Devices again."
+        if errors:
+            return (False, valuesDict, errors)
+        parent = indigo.devices[parent_id]
+        valuesDict["parentDevice"] = str(parent_id)
+        valuesDict["deviceMac"] = mac
+        valuesDict["controllerId"] = str(parent.pluginProps.get("controllerId") or valuesDict.get("controllerId") or "")
+        return (True, valuesDict)
+
     def validateDeviceConfigUi(self, valuesDict, typeId, devId):
         # A single-entry controller menu shows its entry as selected without storing it: store it,
         # or the saved device would have no controller at all.
@@ -8383,6 +8690,8 @@ class Plugin(indigo.PluginBase):
             only = self._dialog_controller_id({})
             if only:
                 valuesDict["controllerId"] = str(only)
+        if typeId == "unifiPort":
+            return self._validate_port_dialog(valuesDict)
         if typeId == "unifiController":
             # The last-result text is display only; do not save it into pluginProps.
             valuesDict["createResult"] = ""
@@ -8426,6 +8735,24 @@ class Plugin(indigo.PluginBase):
         for d in indigo.devices.iter("self.protectCamera"):
             out.append((str(d.id), d.name))
         return out
+
+    def getFirewallPolicyDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        out = [(LIST_ID_ANY, "Any Firewall Policy")]
+        for d in indigo.devices.iter("self.firewallPolicy"):
+            out.append((str(d.id), d.name))
+        return out
+
+    def validateEventConfigUi(self, valuesDict, typeId, eventId):
+        if typeId == "firewallPolicyHit":
+            try:
+                ok = int(str(valuesDict.get("minHits", "1") or "1").strip()) >= 1
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                errors = indigo.Dict()
+                errors["minHits"] = "Enter a whole number of 1 or more."
+                return (False, valuesDict, errors)
+        return (True, valuesDict)
 
     def getMatterNodeDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
         out = [(LIST_ID_ANY, "Any Matter Node")]
@@ -8674,10 +9001,45 @@ class Plugin(indigo.PluginBase):
             out.append((str(d.id), d.name))
         return out
 
+    def getPortParentList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Devices a port can belong to: switches and gateways that report ports (no "Any Device")."""
+        out = []
+        for d in indigo.devices.iter("self.networkDevice"):
+            try:
+                if int(d.states.get("portCount", 0) or 0) > 0:
+                    out.append((str(d.id), d.name))
+            except (TypeError, ValueError):
+                pass
+        return out or [("0", "No switch or gateway with ports yet - discover network devices first")]
+
+    def _dialog_port_parent(self, valuesDict):
+        """The Indigo device id of the switch/gateway a Port dialog refers to (0 if none): the one chosen,
+        else the one whose MAC the dialog already holds (ports made by discovery), else the only
+        candidate - a menu with a single entry is shown as selected without ever storing it."""
+        values = valuesDict or {}
+        try:
+            chosen = int(values.get("parentDevice") or 0)
+        except (TypeError, ValueError):
+            chosen = 0
+        if chosen and chosen in indigo.devices:
+            return chosen
+        mac = str(values.get("deviceMac") or "").lower()
+        candidates = [d for d in indigo.devices.iter("self.networkDevice")
+                      if int(d.states.get("portCount", 0) or 0) > 0]
+        if mac:
+            for d in candidates:
+                if str(d.pluginProps.get("deviceMac", "")).lower() == mac:
+                    return d.id
+        return candidates[0].id if len(candidates) == 1 else 0
+
+    def portParentChanged(self, valuesDict, typeId, devId):
+        """Picking a switch makes Indigo re-read the Port Number list (dynamicReload on that menu)."""
+        return valuesDict
+
     def getPortList(self, filter="", valuesDict=None, typeId="", targetId=0):
         """Port number list, populated based on the selected parent switch."""
         ports = []
-        parent_id = valuesDict.get("parentDevice") if valuesDict else None
+        parent_id = self._dialog_port_parent(valuesDict)
         if not parent_id:
             return [("0", "Select a switch first")]
         try:
@@ -9229,17 +9591,23 @@ class Plugin(indigo.PluginBase):
     def createPortDevices(self, valuesDict, typeId, devId):
         """Create devices for ports of a switch."""
         try:
-            controller_id = self._dialog_controller_id(valuesDict)
-            parent_id     = int(valuesDict.get("parentDevice", 0))
-            controller    = self.controllers.get(controller_id)
-            if not controller or "network_api" not in controller:
-                self.logger.error("Cannot discover ports: Network not connected")
-                return valuesDict
+            # The "Create All Port Devices" button sits in the UniFi Device's own dialog, so the switch (or
+            # gateway) is the device being edited; a dialog that names a parent still wins.
+            try:
+                parent_id = int(valuesDict.get("parentDevice") or devId or 0)
+            except (TypeError, ValueError):
+                parent_id = int(devId or 0)
             if parent_id not in indigo.devices:
                 self.logger.error("Parent switch device not found")
                 return valuesDict
             parent = indigo.devices[parent_id]
-            mac = parent.pluginProps.get("deviceMac", "").lower()
+            controller_id = self._dialog_controller_id(
+                {"controllerId": valuesDict.get("controllerId") or parent.pluginProps.get("controllerId", "")})
+            controller    = self.controllers.get(controller_id)
+            if not controller or "network_api" not in controller:
+                self.logger.error("Cannot discover ports: Network not connected")
+                return valuesDict
+            mac = (parent.pluginProps.get("deviceMac") or valuesDict.get("deviceMac") or "").lower()
             d   = controller["network_api"].get_device(mac)
             if not d:
                 self.logger.error("Could not find parent switch on controller")
@@ -10039,14 +10407,14 @@ class Plugin(indigo.PluginBase):
             try:
                 api.refresh_cache()
                 bulk = api._cameras_by_id.get(cam_id) or {}
-                bulk_dump = json.dumps(bulk, default=str, indent=2)
+                bulk_dump = json.dumps(redact_payload(bulk), default=str, indent=2)
                 self.logger.info(f"[{dev.name}] Bulk list payload ({len(bulk)} top-level keys):\n{bulk_dump}")
             except Exception as e:
                 self.logger.error(f"{dev.name}: Bulk list fetch failed: {e}")
 
             try:
                 single = api.get_camera(cam_id) or {}
-                single_dump = json.dumps(single, default=str, indent=2)
+                single_dump = json.dumps(redact_payload(single), default=str, indent=2)
                 self.logger.info(f"[{dev.name}] Single-camera GET payload ({len(single)} top-level keys):\n{single_dump}")
             except Exception as e:
                 self.logger.error(f"{dev.name}: Single-camera fetch failed: {e}")
@@ -10098,7 +10466,7 @@ class Plugin(indigo.PluginBase):
             if not d:
                 self.logger.error(f"{name}: Device not found on controller (mac={mac})")
                 return valuesDict
-            dump = json.dumps(d, default=str, indent=2)
+            dump = json.dumps(redact_payload(d), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw device payload ({len(d)} top-level keys, "
                 f"type={d.get('type', 'unknown')}, model={d.get('model', '?')}):\n{dump}"
@@ -10172,7 +10540,7 @@ class Plugin(indigo.PluginBase):
             if not c:
                 self.logger.error(f"{name}: Client not found on controller (mac={mac})")
                 return valuesDict
-            dump = json.dumps(c, default=str, indent=2)
+            dump = json.dumps(redact_payload(c), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw client payload ({len(c)} top-level keys):\n{dump}"
             )
@@ -10199,7 +10567,7 @@ class Plugin(indigo.PluginBase):
             if not d:
                 self.logger.error(f"{name}: Door not found on controller (doorId={door_id})")
                 return valuesDict
-            dump = json.dumps(d, default=str, indent=2)
+            dump = json.dumps(redact_payload(d), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw door payload ({len(d)} top-level keys):\n{dump}"
             )
@@ -10226,7 +10594,7 @@ class Plugin(indigo.PluginBase):
             if not s:
                 self.logger.error(f"{name}: Sensor not found on controller (sensorId={sensor_id})")
                 return valuesDict
-            dump = json.dumps(s, default=str, indent=2)
+            dump = json.dumps(redact_payload(s), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw sensor payload ({len(s)} top-level keys):\n{dump}"
             )
@@ -10249,7 +10617,11 @@ class Plugin(indigo.PluginBase):
             if not controller or "network_api" not in controller:
                 self.logger.error(f"{name}: Cannot dump payload — Network not connected")
                 return valuesDict
-            mac = valuesDict.get("deviceMac", "").lower()
+            mac = (valuesDict.get("deviceMac") or "").lower()
+            if not mac:                                       # a port that hasn't been saved yet names its switch instead
+                parent_id = self._dialog_port_parent(valuesDict)
+                if parent_id:
+                    mac = str(indigo.devices[parent_id].pluginProps.get("deviceMac", "")).lower()
             try:
                 port_num = int(valuesDict.get("portNumber", 0))
             except (TypeError, ValueError):
@@ -10266,7 +10638,7 @@ class Plugin(indigo.PluginBase):
             if not port:
                 self.logger.error(f"{name}: Port {port_num} not found in parent switch's port table")
                 return valuesDict
-            dump = json.dumps(port, default=str, indent=2)
+            dump = json.dumps(redact_payload(port), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw port payload ({len(port)} top-level keys):\n{dump}"
             )
@@ -10284,7 +10656,7 @@ class Plugin(indigo.PluginBase):
         if not isinstance(raw, list):
             self.logger.warning(
                 f"{name}: No policy is selected, and the controller's answer to the firewall-policy request "
-                f"wasn't a list ({type(raw).__name__}): {json.dumps(raw, default=str)[:600]}")
+                f"wasn't a list ({type(raw).__name__}): {json.dumps(redact_payload(raw), default=str)[:600]}")
             return
         custom = [p for p in raw if isinstance(p, dict) and not p.get("predefined", False)]
         self.logger.info(
@@ -10323,7 +10695,7 @@ class Plugin(indigo.PluginBase):
             if not policy:
                 self.logger.error(f"{name}: Policy not found on controller (policyId={policy_id})")
                 return valuesDict
-            dump = json.dumps(policy, default=str, indent=2)
+            dump = json.dumps(redact_payload(policy), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw firewall policy payload ({len(policy)} top-level keys):\n{dump}"
             )
@@ -10356,7 +10728,7 @@ class Plugin(indigo.PluginBase):
             redacted = dict(node)
             if "setup_code" in redacted:
                 redacted["setup_code"] = "(redacted)"
-            dump = json.dumps(redacted, default=str, indent=2)
+            dump = json.dumps(redact_payload(redacted), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw Matter node payload ({len(redacted)} top-level keys, pairing code redacted):\n{dump}"
             )
@@ -10383,7 +10755,7 @@ class Plugin(indigo.PluginBase):
             if not router:
                 self.logger.error(f"{name}: Border router not found on controller (mac={router_mac})")
                 return valuesDict
-            dump = json.dumps(router, default=str, indent=2)
+            dump = json.dumps(redact_payload(router), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw Thread border router payload ({len(router)} top-level keys):\n{dump}"
             )
@@ -10414,7 +10786,7 @@ class Plugin(indigo.PluginBase):
             if not route:
                 self.logger.error(f"{name}: Route not found on controller (routeId={route_id})")
                 return valuesDict
-            dump = json.dumps(route, default=str, indent=2)
+            dump = json.dumps(redact_payload(route), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw traffic route payload ({len(route)} top-level keys):\n{dump}"
             )
@@ -10445,7 +10817,7 @@ class Plugin(indigo.PluginBase):
             if not fwd:
                 self.logger.error(f"{name}: Rule not found on controller (forwardId={forward_id})")
                 return valuesDict
-            dump = json.dumps(fwd, default=str, indent=2)
+            dump = json.dumps(redact_payload(fwd), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw port forward payload ({len(fwd)} top-level keys):\n{dump}"
             )
@@ -10478,7 +10850,7 @@ class Plugin(indigo.PluginBase):
             for key in ("x_passphrase", "x_iapp_key"):
                 if key in redacted:
                     redacted[key] = "(redacted)"
-            dump = json.dumps(redacted, default=str, indent=2)
+            dump = json.dumps(redact_payload(redacted), default=str, indent=2)
             self.logger.info(
                 f"[{name}] Raw WLAN payload ({len(wlan)} top-level keys, password redacted):\n{dump}"
             )
@@ -10526,13 +10898,13 @@ class Plugin(indigo.PluginBase):
             self.logger.info(
                 f"[{name}] Alarm Manager diagnostic dump\n"
                 f"=== Bootstrap top-level keys (type/count only) ===\n"
-                f"{json.dumps(top_level_summary, indent=2, default=str)}\n"
+                f"{json.dumps(redact_payload(top_level_summary), indent=2, default=str)}\n"
                 f"=== Full content of plausibly-relevant keys ({', '.join(detail_keys) or 'none found'}) ===\n"
-                f"{json.dumps(detail, indent=2, default=str)}\n"
+                f"{json.dumps(redact_payload(detail), indent=2, default=str)}\n"
                 f"=== What get_alarm_profiles() currently extracts from the above ===\n"
-                f"{json.dumps(profiles, indent=2, default=str)}\n"
+                f"{json.dumps(redact_payload(profiles), indent=2, default=str)}\n"
                 f"=== What get_alarm_state() currently extracts from the above ===\n"
-                f"{json.dumps(state, indent=2, default=str)}"
+                f"{json.dumps(redact_payload(state), indent=2, default=str)}"
             )
         except Exception as e:
             self.logger.error(f"dumpAlarmProfilePayload error: {e}")
@@ -10579,10 +10951,10 @@ class Plugin(indigo.PluginBase):
             self.logger.info(
                 f"[{name}] Package camera diagnostic dump\n"
                 f"=== RTSP streams (official API, cameraId={cam_id}) ===\n"
-                f"{json.dumps(rtsp_streams, indent=2, default=str)}\n"
+                f"{json.dumps(redact_payload(rtsp_streams), indent=2, default=str)}\n"
                 f"=== Package-related flags from legacy bootstrap "
                 f"({'found' if bcam else 'no legacy data available/camera not found there'}) ===\n"
-                f"{json.dumps(package_flags, indent=2, default=str)}"
+                f"{json.dumps(redact_payload(package_flags), indent=2, default=str)}"
             )
         except Exception as e:
             self.logger.error(f"dumpPackageCameraPayload error: {e}")

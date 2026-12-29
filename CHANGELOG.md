@@ -4,6 +4,89 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.34] - Secrets hidden in diagnostic dumps; port devices fixed; switch details; policy devices stay current
+
+Requested while testing 3.12.33 against a real policy ("add the hits options"). The Firewall Policy
+device already had `hits` and `lastHit` states, but looking at how they were filled showed they never
+changed: policy, traffic route and port forward devices were only written when the device started or
+was switched from Indigo, so a policy's hit count froze at plugin start, and a policy enabled or
+disabled in the UniFi app was never noticed until a restart.
+
+- **Policy, traffic route and port forward devices now refresh about once a minute.** One request per
+  kind, shared by every device of that kind (so three policy devices cost one request, not three), and
+  no requests at all when there are no such devices. A failed refresh leaves the states as they were
+  rather than flagging an error for a passing network blip.
+- **New Firewall Policy states:** `hitsSinceLastCheck`, `lastHitEpoch` (Unix seconds, for conditions
+  such as "hit in the last 10 minutes"), `policyIndex` (the 10000+ number the UniFi UI shows),
+  `sourceType` and `sourceCount` (how many devices or networks the rule's source lists), `destinationType`
+  (what it matches: ANY, APP_CATEGORY...), `protocol`, `ipVersion`, `loggingEnabled` and `scheduleMode`. `hitsSinceLastCheck` reports 0 on the first look after the plugin
+  starts (it has nothing to compare with, and must not report everything counted while it was off), and
+  treats a counter that went down as reset on the controller.
+- **New trigger, Firewall Policy: Was Hit.** Fires when a policy's hit count has gone up since the
+  previous check, for one policy or any. "Minimum new hits" (default 1) stops a rule that blocks all day
+  from firing for every trickle of traffic. It is checked about once a minute, so it tells you a rule
+  has been hitting, not the moment of the hit. The setting is validated when the trigger is saved.
+- **Fast-changing counters stay out of the SQL Logger by default.** `hits`, `hitsSinceLastCheck`,
+  `lastHit` and `lastHitEpoch` on a Firewall Policy device are added to the device's SQL Logger ignore
+  list (once, and never over a list you have already set), as the author's other plugins do.
+- **Port Forward and Traffic Route devices gain descriptive states.** Neither record type carries hit
+  counters (checked against real records from Network 11.2.51), so there is nothing like `hits` to add;
+  what they do carry is now exposed. Port forward: `loggingEnabled`, `sourceAddress` ("any" or the IP
+  or range it accepts connections from) and `wanInterface`. Traffic route: `targetType` (who it applies
+  to, such as ALL_CLIENTS) and `domains` (the domains it matches: the first ten, then "(+N more)").
+- **Switches now report their details, and every device says where it plugs in.** A switch used to have
+  only two of its states filled (port count and a PoE total): client counts and satisfaction read 0 although
+  the controller reports them, and its temperature was never shown, because switches send it as
+  `general_temperature` rather than in the `system-stats` list the plugin read. Now, for switches:
+  `connectedClients`, `userClients`, `guestClients`, `satisfaction` (not written when the controller says -1,
+  meaning no data), `temperature` (when the switch has a sensor), and new `fanLevel`, `overheating`,
+  `poeBudgetWatts`, `poeUsagePercent` (PoE drawn as a share of the budget) and `portsUp`. For every network
+  device that reports an uplink (all but the gateway): `uplinkDevice` (its name, or the MAC if that device
+  isn't one of yours in Indigo), `uplinkPort` (the port on that device), `uplinkSpeedMbps`, `uplinkMedia`
+  (GE, SFP+...) and `uplinkUp` (a device that omits the flag is treated as up). For every network device:
+  `serialNumber`. Nothing was removed, so existing triggers and control pages are unaffected; access points,
+  the gateway and the LTE unit simply leave the switch-only states at 0 or blank.
+- **Secrets no longer appear in the plugin's diagnostic dumps.** The "Dump Device Payload" buttons and the
+  debug dump of every network device printed a controller's whole record unchanged, including each device's
+  authentication key (`x_authkey`), its wireless-uplink key, its log-signing key, its SSH host-key fingerprint
+  and the gateway's public IP address. People are asked to paste these into bug reports, and one did, in a
+  public GitHub issue. Every dump now goes through one filter (`redact_payload`): values under keys that name
+  a secret (auth/signing/pairing keys, passphrases, passwords, tokens, private and pre-shared keys) become
+  "(redacted)", public IP addresses become "(public IP)" (IPv4 under IP-named keys; IPv6 anywhere, including
+  interface addresses such as `…::1/64`, whose prefix identifies a household's ISP allocation: a real access
+  point's `ipv6` field showed it), and RTSP stream URLs, which work as a password for the stream, are hidden. Private addresses, MACs, models and firmware versions are kept
+  because diagnosis needs them, and booleans such as `x_has_ssh_hostkey: false` still read. Wi-Fi passphrases
+  and Matter pairing codes were already hidden. **This affects every earlier release:** if you have pasted a
+  log or dump anywhere public, treat the keys in it as exposed.
+- **The UniFi Port dialog works, and so does "Create All Port Devices".** (Issue #11.) The Port Number list was
+  built when the dialog opened and never refreshed when you picked a switch, so it said "Select a switch
+  first" forever; the Parent Switch menu listed "Any Device" and every access point; a hand-made port never
+  recorded its switch's MAC, which the runtime needs to link it; the Dump button looked for that MAC and so
+  always said "Missing parent switch/port number"; and "Create All Port Devices", which sits in the UniFi
+  Device's own dialog, looked for a "parent switch" that dialog doesn't have. Now the Parent Switch menu lists
+  only devices that report ports (switches and gateways), the port list refreshes when one is picked (and
+  copes with a menu that shows its only entry without storing it), saving checks that a switch and port are
+  chosen and records the MAC, the Dump button works before saving, and the button creates ports for the
+  device it is opened from.
+- **Gateways report their port count**, so a UCG/UDM's ports can be chosen and discovered like a switch's.
+  Access points and the LTE unit report 0: an access point lists its own two Ethernet ports, which briefly put it
+  in the Port dialog's switch menu.
+- **Port devices now report bytes as well as packets.** `rxBytes` and `txBytes` have been declared since 3.12.17
+  but were never written, although the controller sends them.
+- **An uplink's name no longer starts as a MAC.** The controller's record already names the device a device
+  plugs into (`uplink_device_name`); asking Indigo instead only worked once that device had been linked, so the
+  first update after a start showed its MAC until the next refresh.
+- **Settings that did nothing were removed, and duplicate action names were told apart.** The plugin-wide
+  "Client Auto-Discovery" checkboxes (one of them ticked by default) were read by no code at all; only the
+  controller device's "Auto-create on connect" ever mattered, and still does. The device-targeted "Create All
+  Clients", "Create Unknown Clients" and "Remove Missing Clients" actions, which shared a name with their
+  pick-the-controller twins, now end "(on a controller device)", and the package-camera RTSP actions end
+  "(package camera)". Action ids are unchanged, so saved actions keep working.
+- **A malformed port entry can no longer stop a switch updating.**
+- Tests: 298 pass (174 from 3.12.33 + 124 new, built on real records with MAC addresses, serial numbers,
+  keys, domains, ids and addresses replaced). Run against the 3.12.33 code, 113 of the 124 fail; the other 11
+  check behaviour that must not change or only mean something with the new code.
+
 ## [3.12.33] - Dialogs fall back to the only controller; the firewall policy list and its Dump button say what the controller returned
 
 Reported by a user (issue #10) with a single UniFi Cloud Gateway Fiber: creating a Firewall Policy

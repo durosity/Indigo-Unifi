@@ -145,7 +145,7 @@
 	</Action>
 
 	<Action id="discoverAllClients" deviceFilter="self.unifiController">
-		<Name>Create All Clients</Name>
+		<Name>Create All Clients (on a controller device)</Name>
 		<CallbackMethod>actionDiscoverAllClients</CallbackMethod>
 		<ConfigUI>
 			<Field id="minLastSeen" type="menu" defaultValue="30">
@@ -162,7 +162,7 @@
 	</Action>
 
 	<Action id="discoverUnknownClients" deviceFilter="self.unifiController">
-		<Name>Create Unknown Clients</Name>
+		<Name>Create Unknown Clients (on a controller device)</Name>
 		<CallbackMethod>actionDiscoverUnknownClients</CallbackMethod>
 		<ConfigUI>
 			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
@@ -172,7 +172,7 @@
 	</Action>
 
 	<Action id="removeMissingClients" deviceFilter="self.unifiController">
-		<Name>Remove Missing Clients</Name>
+		<Name>Remove Missing Clients (on a controller device)</Name>
 		<CallbackMethod>actionRemoveMissingClients</CallbackMethod>
 		<ConfigUI>
 			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
@@ -411,12 +411,12 @@
 	</Action>
 
 	<Action id="enablePackageCameraRtsp" deviceFilter="self.protectPackageCamera">
-		<Name>Enable RTSP Streaming</Name>
+		<Name>Enable RTSP Streaming (package camera)</Name>
 		<CallbackMethod>actionEnablePackageCameraRtsp</CallbackMethod>
 	</Action>
 
 	<Action id="disablePackageCameraRtsp" deviceFilter="self.protectPackageCamera">
-		<Name>Disable RTSP Streaming</Name>
+		<Name>Disable RTSP Streaming (package camera)</Name>
 		<CallbackMethod>actionDisablePackageCameraRtsp</CallbackMethod>
 	</Action>
 

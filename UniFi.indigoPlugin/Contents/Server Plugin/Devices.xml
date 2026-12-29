@@ -984,6 +984,61 @@
 				<TriggerLabel>PoE Consumption</TriggerLabel>
 				<ControlPageLabel>PoE (Watts)</ControlPageLabel>
 			</State>
+			<State id="uplinkDevice">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Uplink Device</TriggerLabel>
+				<ControlPageLabel>Uplink Device</ControlPageLabel>
+			</State>
+			<State id="uplinkPort">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Uplink Port (on the device it connects to)</TriggerLabel>
+				<ControlPageLabel>Uplink Port</ControlPageLabel>
+			</State>
+			<State id="uplinkSpeedMbps">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Uplink Speed (Mbps)</TriggerLabel>
+				<ControlPageLabel>Uplink Mbps</ControlPageLabel>
+			</State>
+			<State id="uplinkMedia">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Uplink Media (GE, SFP+...)</TriggerLabel>
+				<ControlPageLabel>Uplink Media</ControlPageLabel>
+			</State>
+			<State id="uplinkUp">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>Uplink Up</TriggerLabel>
+				<ControlPageLabel>Uplink Up</ControlPageLabel>
+			</State>
+			<State id="poeBudgetWatts">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>PoE Budget (Watts)</TriggerLabel>
+				<ControlPageLabel>PoE Budget</ControlPageLabel>
+			</State>
+			<State id="poeUsagePercent">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>PoE Budget Used (%)</TriggerLabel>
+				<ControlPageLabel>PoE Used %</ControlPageLabel>
+			</State>
+			<State id="fanLevel">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Fan Level (%)</TriggerLabel>
+				<ControlPageLabel>Fan</ControlPageLabel>
+			</State>
+			<State id="overheating">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>Overheating</TriggerLabel>
+				<ControlPageLabel>Overheating</ControlPageLabel>
+			</State>
+			<State id="portsUp">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Ports Up</TriggerLabel>
+				<ControlPageLabel>Ports Up</ControlPageLabel>
+			</State>
+			<State id="serialNumber">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Serial Number</TriggerLabel>
+				<ControlPageLabel>Serial</ControlPageLabel>
+			</State>
 			
 			<!-- AP-specific -->
 			<State id="connectedClients">
@@ -1139,14 +1194,15 @@
 			</Field>
 			<Field id="parentDevice" type="menu">
 				<Label>Parent Switch:</Label>
-				<List class="self" filter="" method="getNetworkDeviceList"/>
+				<List class="self" filter="" method="getPortParentList"/>
+				<CallbackMethod>portParentChanged</CallbackMethod>
 			</Field>
 			<Field id="portNumber" type="menu">
 				<Label>Port Number:</Label>
-				<List class="self" filter="" method="getPortList"/>
+				<List class="self" filter="" method="getPortList" dynamicReload="true"/>
 			</Field>
 			<Field id="helpLabel" type="label" fontSize="small" fontColor="darkgray">
-				<Label>Select the switch and port number for this device. Port states will update automatically.</Label>
+				<Label>Pick the switch (or gateway), then the port - the port list fills in once a switch is chosen. Port states will update automatically. To make a device for every port at once, open the switch's UniFi Device and use Create All Port Devices.</Label>
 			</Field>
 			
 			<Field id="label2" type="label">
@@ -1620,6 +1676,56 @@
 				<TriggerLabel>Last Hit</TriggerLabel>
 				<ControlPageLabel>Last Hit</ControlPageLabel>
 			</State>
+			<State id="hitsSinceLastCheck">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Hits Since Last Check</TriggerLabel>
+				<ControlPageLabel>New Hits</ControlPageLabel>
+			</State>
+			<State id="lastHitEpoch">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Last Hit (Unix Time)</TriggerLabel>
+				<ControlPageLabel>Last Hit (Unix)</ControlPageLabel>
+			</State>
+			<State id="policyIndex">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Policy Index</TriggerLabel>
+				<ControlPageLabel>Index</ControlPageLabel>
+			</State>
+			<State id="sourceType">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Source Type (Client/Any/Network...)</TriggerLabel>
+				<ControlPageLabel>Source Type</ControlPageLabel>
+			</State>
+			<State id="sourceCount">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Source Count (devices or networks)</TriggerLabel>
+				<ControlPageLabel>Source Count</ControlPageLabel>
+			</State>
+			<State id="destinationType">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Destination Type (Any/App Category/Network...)</TriggerLabel>
+				<ControlPageLabel>Destination Type</ControlPageLabel>
+			</State>
+			<State id="protocol">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Protocol</TriggerLabel>
+				<ControlPageLabel>Protocol</ControlPageLabel>
+			</State>
+			<State id="ipVersion">
+				<ValueType>String</ValueType>
+				<TriggerLabel>IP Version</TriggerLabel>
+				<ControlPageLabel>IP Version</ControlPageLabel>
+			</State>
+			<State id="loggingEnabled">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>Logging Enabled</TriggerLabel>
+				<ControlPageLabel>Logging</ControlPageLabel>
+			</State>
+			<State id="scheduleMode">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Schedule Mode</TriggerLabel>
+				<ControlPageLabel>Schedule</ControlPageLabel>
+			</State>
 			<State id="status">
 				<ValueType>String</ValueType>
 				<TriggerLabel>Status</TriggerLabel>
@@ -1816,6 +1922,16 @@
 				<TriggerLabel>Kill Switch Enabled</TriggerLabel>
 				<ControlPageLabel>Kill Switch</ControlPageLabel>
 			</State>
+			<State id="targetType">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Target Type (All Clients/Client/Network...)</TriggerLabel>
+				<ControlPageLabel>Target</ControlPageLabel>
+			</State>
+			<State id="domains">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Domains Matched</TriggerLabel>
+				<ControlPageLabel>Domains</ControlPageLabel>
+			</State>
 			<State id="status">
 				<ValueType>String</ValueType>
 				<TriggerLabel>Status</TriggerLabel>
@@ -1874,6 +1990,21 @@
 				<ValueType>String</ValueType>
 				<TriggerLabel>Forward (WAN) Port</TriggerLabel>
 				<ControlPageLabel>Forward Port</ControlPageLabel>
+			</State>
+			<State id="loggingEnabled">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>Logging Enabled</TriggerLabel>
+				<ControlPageLabel>Logging</ControlPageLabel>
+			</State>
+			<State id="sourceAddress">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Source Address (Any or an IP/range)</TriggerLabel>
+				<ControlPageLabel>Source</ControlPageLabel>
+			</State>
+			<State id="wanInterface">
+				<ValueType>String</ValueType>
+				<TriggerLabel>WAN Interface</TriggerLabel>
+				<ControlPageLabel>WAN</ControlPageLabel>
 			</State>
 			<State id="protocol">
 				<ValueType>String</ValueType>

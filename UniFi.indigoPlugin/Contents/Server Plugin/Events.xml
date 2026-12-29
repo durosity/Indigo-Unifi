@@ -180,6 +180,25 @@
 		</ConfigUI>
 	</Event>
 
+	<!-- Firewall Policy (3.12.34) - fires when a policy's hit counter has gone up since the last
+	     look (the controller is asked about once a minute). "Minimum new hits" keeps a busy rule
+	     from firing for every trickle of traffic. -->
+	<Event id="firewallPolicyHit">
+		<Name>Firewall Policy: Was Hit</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Firewall Policy:</Label>
+				<List class="self" filter="" method="getFirewallPolicyDeviceList"/>
+			</Field>
+			<Field id="minHits" type="textfield" defaultValue="1">
+				<Label>Minimum new hits:</Label>
+			</Field>
+			<Field id="minHitsHelp" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Checked about once a minute. Fires when the policy has been hit at least this many times since the previous check. A rule that blocks constantly will fire every check unless you raise this.</Label>
+			</Field>
+		</ConfigUI>
+	</Event>
+
 	<!-- Thread Border Router (3.12.20) - fires when a previously-reachable
 	     border router stops being reported as fresh/reachable - explains
 	     a Matter device misbehaving for an infrastructure reason rather

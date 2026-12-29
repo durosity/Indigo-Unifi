@@ -119,13 +119,14 @@ and click the buttons for whichever you want to import:
 - **UNAS Device** — single device exposing storage stats
 - **UNAS Fan** — dimmer-style device for fan mode (low/balanced/high)
 
-### Step 3: Discover ports (optional)
+### Step 3: Create port devices (optional)
 
-To create devices for individual switch ports:
+To create devices for individual switch (or gateway) ports, either:
 
-1. Go to **Plugins → UniFi → Discover Ports** (if menu present), or open the
-   Controller and use the port discovery action.
-2. Pick the parent switch, click discover.
+- open a switch's or gateway's **UniFi Device** in Indigo and click **Create All Port Devices**
+  (one device per port), or
+- make a single one by hand: **New Device → UniFi → UniFi Port**, pick the switch, then the port
+  (the port list fills in once a switch is chosen).
 
 Port devices respect a **Control Mode** prop:
 - `poe` (default): on/off toggles PoE auto/off
@@ -149,6 +150,7 @@ Port devices respect a **Control Mode** prop:
 | Door: lock / unlock                         | WebSocket  |
 | Camera/device: CPU, memory, temperature     | Polled (stats interval)     |
 | UNAS: storage, RAID, disk health            | Polled (stats interval)     |
+| Firewall policy / traffic route / port forward: enabled state, hit counts | Polled (about every minute) |
 | Anything missed by WebSocket                | Polled (sanity interval)    |
 
 Stats and sanity intervals are configurable per-controller from the dropdowns
@@ -193,6 +195,8 @@ directly to that port with Bearer auth.
 - **Port**: link up, link down, PoE enabled, PoE disabled
 - **Client**: connected, disconnected, blocked, unblocked
 - **Door**: locked, unlocked
+- **Firewall policy**: was hit (for one policy or any, with a minimum number of new hits; checked
+  about once a minute)
 
 ---
 
@@ -245,6 +249,15 @@ routes, port forwards, WLANs, PoE/port and device control, client purge). Protec
 Drive keep working as normal - door unlocks, camera controls, RTSP streams and UNAS fan control.
 
 ---
+
+## Sharing logs and dumps safely
+
+The **Dump Device Payload** buttons and the debug log print what the controller sent. The plugin hides
+secrets in them - device authentication and signing keys, Wi-Fi passphrases, passwords, tokens, pairing
+codes, RTSP stream URLs and public IP addresses - but it is still worth a glance before pasting a log into a
+public issue: MAC addresses, serial numbers, device names and private (LAN) addresses are kept because
+diagnosis needs them. If you have pasted a log or dump from a release before 3.12.34, treat any keys in it
+as exposed.
 
 ## Logging
 

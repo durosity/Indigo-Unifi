@@ -29,23 +29,4 @@
 	<Field id="readOnlyHelp" type="label" fontSize="small" fontColor="darkgray">
 		<Label>When ticked, the plugin never changes your UniFi Network application: firewall policies, traffic routes, port forwards, WLANs, PoE/port control, device restarts and client purge are blocked and logged instead of sent (client purge runs as a dry run). Protect, Access and Drive are not affected - cameras, RTSP streams, door unlocks, doorbells and the UNAS keep working as normal.</Label>
 	</Field>
-
-	<Field id="separator1" type="separator"/>
-	<Field id="label1" type="label">
-		<Label>═══ Client Auto-Discovery ═══</Label>
-	</Field>
-	
-	<Field id="autoCreateClients" type="checkbox" defaultValue="true">
-		<Label>Auto-create client devices:</Label>
-	</Field>
-	
-	<Field id="autoCreateKnownOnly" type="checkbox" defaultValue="true" visibleBindingId="autoCreateClients" visibleBindingValue="true">
-		<Label>Only auto-create known clients:</Label>
-	</Field>
-	
-	<Field id="helpText" type="label" fontSize="small" fontColor="darkgray" visibleBindingId="autoCreateClients" visibleBindingValue="true">
-		<Label>• Known clients are devices the controller recognizes (not guests/temporary devices)
-• Unknown clients (guests, one-time visitors) won't auto-create devices
-• Use "Create Unknown Clients" action to manually add unknown clients</Label>
-	</Field>
 </PluginConfig>
