@@ -191,7 +191,7 @@ directly to that port with Bearer auth.
 - **Camera**: motion, person, vehicle, package, doorbell ring, connect,
   disconnect, became dark, became light
 - **Sensor**: motion, contact opened, contact closed, alarm triggered
-- **Network device**: came online, went offline
+- **Network device**: came online, went offline, configuration error
 - **Port**: link up, link down, PoE enabled, PoE disabled
 - **Client**: connected, disconnected, blocked, unblocked; **New Client Seen** (a client with no Indigo device
   connects; see below)
@@ -250,6 +250,33 @@ routes, port forwards, WLANs, PoE/port and device control, client purge). Protec
 Drive keep working as normal - door unlocks, camera controls, RTSP streams and UNAS fan control.
 
 ---
+
+### Smart detections count as motion
+
+Some cameras report a person or vehicle without a plain motion event, so Motion Detected never fires. The controller
+dialog's **Smart detections count as motion** (off by default) makes a smart detection switch motion on too. The motion
+trigger still fires only once per occurrence, when motion turns on from off.
+
+### Protect sensors
+
+Protect sensors report open/closed, motion, battery, temperature, humidity and light, a leak sensor reads Wet or Dry,
+and a smoke/CO alarm or tamper switches its state on. If you own Protect sensors and want to help check them, tick
+**Capture Protect sensor data** on the controller dialog (off by default), make the sensor do something, and send the
+Event Log lines containing "[Sensor capture]".
+
+### Automatically start streams
+
+On the controller dialog, **Automatically start streams** (off by default) starts high, medium and low RTSP streams
+for any camera that has an Indigo device but no stream in Protect, once, so its URL states fill in. A camera that
+already has any stream is left alone, and a stream you switch off later is never switched back on. It changes the
+camera's settings in Protect, so it is opt-in. It is checked about every 15 minutes.
+
+### Networks and VLANs
+
+**Actions > UniFi > Discover Networks / VLANs (wired and VPN)** makes a read-only device for every network on the controller - the
+default LAN, VLANs, guest and VPN networks. Each shows its VLAN id, purpose, subnet, DHCP and how many clients are
+on it (refreshed about once a minute), and reads Enabled or Disabled. They never change the network. You can also
+make one by hand: New Device > UniFi > UniFi Network (VLAN).
 
 ### New-client alerts
 

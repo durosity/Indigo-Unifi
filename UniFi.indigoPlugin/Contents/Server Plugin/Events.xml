@@ -511,6 +511,19 @@
 		</ConfigUI>
 	</Event>
 
+	<Event id="deviceConfigError">
+		<Name>Network Device: Configuration Error</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Device:</Label>
+				<List class="self" filter="" method="getNetworkDeviceList"/>
+			</Field>
+			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Fires when UniFi reports a problem applying a configuration change to a device ("There is a problem with applying the recent configuration"). The device's "Last Event Message" state has the details.</Label>
+			</Field>
+		</ConfigUI>
+	</Event>
+
 	<Event id="deviceAdopted">
 		<Name>Network Device: Adopted</Name>
 		<ConfigUI>

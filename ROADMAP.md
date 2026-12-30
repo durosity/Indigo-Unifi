@@ -27,11 +27,12 @@ A **Client: New Client Seen** trigger (details in `newClient*` states on the con
 guest, scope and private-MAC filters) and a separate **folder for auto-created clients**. Also from the same
 report: the device-creating dialog buttons now run in the background so Indigo's dialog never times out.
 
-## Planned (requested in issue #11): networks and VLANs
+## Done in 3.12.36 (requested in issue #11): networks and VLANs
 
-A read-only **Network** device (one per VLAN/network, including the VPN networks): name, VLAN id, purpose,
-subnet, enabled, DHCP, and a client count. The controller's network list is already fetched by the API layer;
-nothing uses it yet.
+A read-only **UniFi Network (VLAN)** device, one per network including VPN networks: name, VLAN id, purpose,
+subnet, gateway, DHCP, guest flag, VPN type and a client count. Still to do: check it against real network records
+(the Dump Device Payload button is there for that), and decide whether an enable/disable control is wanted - it
+would need to sit behind read-only mode and warn that switching a network off disconnects everything on it.
 
 ## Idea: re-enable a disabled gateway automatically
 
@@ -48,34 +49,28 @@ and serial number. Nothing was removed, so the AP and cellular states are still 
 fill them: states belong to a device type in Indigo, so hiding them per device would need per-model state lists
 and would break anything that refers to them.
 
-## Planned (owner's request): start RTSP streams automatically for new cameras
+## Done in 3.12.37 (owner's request): start RTSP streams automatically for new cameras
 
-An opt-in setting along the lines of **"Automatically start streams if a camera is added"**: when
-a camera is added to Indigo and Protect has no RTSP stream for it, the plugin switches one on, so
-it doesn't have to be done camera by camera with the Enable RTSP Streaming action. Default OFF,
-because unlike the RTSP URL sync (a read-only GET) this changes things on the controller. Not
-built yet. To settle when it is: which qualities to start (high / medium / low, and the package
-lens where a camera has one), whether it applies only to cameras created from now on or also to
-existing cameras that lack a stream, and whether it belongs on the Controller device or in the
-plugin config. It would reuse the existing create path (`create_rtsps_streams`).
+An opt-in **Automatically start streams** tick-box on the controller dialog (default off). A camera with an Indigo
+device and no stream at all gets high, medium and low started, once; a camera with any stream is left alone and
+remembered, so a stream switched off later stays off. Retried after an hour on a failure (five minutes when Protect
+is rate-limiting).
 
-**Issue #2** items not yet verified or done (from simons-plugins' review of 3.12.26):
-- Audio detections: the first event frame carries no types and later updates are ignored, so the
-  speech / smoke / CO states may never become True.
-- Overlapping events: the first "end" clears the camera; a detection type joining mid-event is
-  dropped; `smartDetectZone` doesn't set `motionDetected`.
-- A 404 or 401/403 at *first* connect stops that WebSocket until reload (kept deliberately, now
-  logged at warning level).
-- `eventFeedLive` isn't written when Protect never connected at startup, so a stale True can
-  survive from the last run.
-- Sensor polling reads `stats.motion.isTriggered` / `stats.alarm.isTriggered`, which don't appear
-  in the API spec (unverifiable without a Protect sensor).
-- UNAS Reboot/Shutdown treat a network error as success; alarm profiles always read Disarmed
-  (already noted in the code).
-- Make `paramiko` optional (only UNAS fan control needs it) rather than capping `cryptography`.
-- Simon's questions: take the Protect event handling as a separate `protect_events.py` module with
-  its own tests, and one-PR-per-item versus grouped PRs. Also offered: a "Client: New Client
-  Connected" event with an optional SSID filter.
+**Issue #2** (simons-plugins' review of 3.12.26). Done in 3.12.37: detection types named in a later update,
+overlapping events, a stale `eventFeedLive` after a restart, and UNAS Reboot/Shutdown reporting failure as success;
+in 3.12.38: sensor polling; in 3.12.39: smart detections counting as motion (opt-in).
+Still open:
+- Sensor polling read `stats.motion.isTriggered` / `stats.alarm.isTriggered`, which are not in the sensor record: fixed
+  in 3.12.38 using the official field names (`isMotionDetected`, `alarmTriggeredAt`, `leakDetectedAt` ...). Still to
+  confirm on a real sensor: when the controller clears an alarm or leak timestamp (the opt-in **Capture Protect sensor
+  data** setting exists to record that).
+- `smartDetectZone` doesn't set `motionDetected`: done in 3.12.39 as the opt-in **Smart detections count as motion**,
+  which fires the motion trigger only when motion turns on from off, so one occurrence is still one trigger.
+- A 404 or 401/403 at *first* connect stops that WebSocket until reload (kept deliberately, logged at warning level).
+- Alarm profiles always read Disarmed (noted in the code).
+- Make `paramiko` optional (only UNAS fan control needs it) rather than capping `cryptography`: it would break UNAS
+  fan control for anyone relying on it, so it needs a migration plan.
+- Take the Protect event handling out into a separate `protect_events.py` module with its own tests.
 
 ## Protect 8.0: UniFi Access merges into Protect - WAITING (announced, not released)
 

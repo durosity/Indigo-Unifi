@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.35
+# Version: 3.12.39
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -41,7 +41,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.35"
+PLUGIN_VERSION       = "3.12.39"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -92,6 +92,11 @@ STATE_LIST_REFRESH_SEC       = 600
 RTSP_SYNC_SPACING_SEC        = 1.0
 RTSP_SYNC_RETRY_SEC          = 60
 RTSP_SYNC_MAX_RETRIES        = 3
+# Opt-in "Automatically start streams": the qualities started for a camera that has none, and how long to
+# leave a camera alone after a failed attempt (a short wait when Protect is rate-limiting).
+RTSP_AUTO_QUALITIES          = ("high", "medium", "low")
+RTSP_AUTO_RETRY_SEC          = 3600
+RTSP_AUTO_RATE_LIMIT_SEC     = 300
 
 # UniFi device `type` values of gateways (UDM / UDM Pro / UDR / Cloud Gateways, USG, UXG).
 # The plugin never disables one: it is the router, and a disabled gateway is drawn greyed
@@ -109,6 +114,21 @@ _SECRET_KEY_RE = re.compile(
     r"(authkey|vwirekey|passphrase|password|passwd|psk|secret|token|api[_-]?key|private[_-]?key|"
     r"credentials?$|hostkey|ssh_key|setup_code|(^|_)key$)", re.I)
 _RTSP_URL_RE = re.compile(r"^rtsps?://", re.I)
+
+# Secrets that sit inside a text value rather than under a secret-looking key: a WireGuard client configuration
+# stored as one string has a "PrivateKey = ..." line under a harmless name; a VPN profile can hold a PEM private
+# key; a config can say "password=...". Found on a real NordVPN client network.
+_SECRET_TEXT_RES = (
+    (re.compile(r"(?im)^(\s*(?:PrivateKey|PresharedKey)\s*=\s*)\S+"), r"\1(redacted)"),
+    (re.compile(r"-----BEGIN ([A-Z ]*PRIVATE KEY)-----.*?-----END \1-----", re.S), r"(redacted \1)"),
+    (re.compile(r"(?i)\b(password|passwd|secret|token|psk)(\s*[=:]\s*)\S+"), r"\1\2(redacted)"),
+)
+
+
+def _redact_text(text):
+    for pattern, replacement in _SECRET_TEXT_RES:
+        text = pattern.sub(replacement, text)
+    return text
 
 
 def _is_public_ip(value):
@@ -130,7 +150,9 @@ def redact_payload(obj, _key=""):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if _SECRET_KEY_RE.search(str(k)) and not isinstance(v, bool) and v not in (None, "", [], {}):
+            # A public key is not a secret (and is useful in a diagnosis), so only the private side is hidden.
+            if (_SECRET_KEY_RE.search(str(k)) and "public" not in str(k).lower()
+                    and not isinstance(v, bool) and v not in (None, "", [], {})):
                 out[k] = "(redacted)"
             else:
                 out[k] = redact_payload(v, str(k))
@@ -146,6 +168,7 @@ def redact_payload(obj, _key=""):
         # anything with a colon that parses as a global IPv6 address is hidden wherever it is.
         if (ip_key or ":" in obj) and _is_public_ip(obj):
             return "(public IP)"
+        return _redact_text(obj)
     return obj
 
 
@@ -185,6 +208,30 @@ NEW_CLIENT_SPACING_SEC  = 1.5
 NEW_CLIENT_RECENT_SEC   = 900
 NEW_CLIENT_CONNECT_KEYS = frozenset({"EVT_WU_Connected", "EVT_WG_Connected", "EVT_LU_Connected", "EVT_LG_Connected"})
 NEW_CLIENT_GUEST_KEYS   = frozenset({"EVT_WG_Connected", "EVT_LG_Connected"})
+
+# Protect smart-detect and audio types -> (state, "last seen" state or None, trigger id). The types are named in
+# the events' smartDetectTypes; ones not listed here are tracked but do nothing.
+SMART_DETECT_STATES = {
+    "person":  ("personDetected",  "lastPersonDetection", "personDetected"),
+    "vehicle": ("vehicleDetected", None,                  "vehicleDetected"),
+    "package": ("packageDetected", None,                  "packageDetected"),
+}
+AUDIO_DETECT_STATES = {            # confirmed against the official smartDetectTypes enum, not guessed
+    "alrmSmoke":      ("smokeAlarmDetected",   "smokeAlarmDetected"),
+    "alrmCmonx":      ("coAlarmDetected",      "coAlarmDetected"),
+    "alrmSiren":      ("sirenDetected",        "sirenDetected"),
+    "alrmBabyCry":    ("babyCryDetected",      "babyCryDetected"),
+    "alrmSpeak":      ("speechDetected",       "speechDetected"),
+    "alrmBark":       ("barkDetected",         "barkDetected"),
+    "alrmBurglar":    ("burglarAlarmDetected", "burglarAlarmDetected"),
+    "alrmCarHorn":    ("carHornDetected",      "carHornDetected"),
+    "alrmGlassBreak": ("glassBreakDetected",   "glassBreakDetected"),
+}
+# The fields of a Protect sensor record that "Capture Protect sensor data" logs (none identifies anyone).
+SENSOR_CAPTURE_FIELDS = ("state", "mountType", "isOpened", "openStatusChangedAt", "isMotionDetected", "motionDetectedAt",
+                         "alarmTriggeredAt", "leakDetectedAt", "externalLeakDetectedAt", "tamperingDetectedAt",
+                         "wirelessConnectionState")
+_MAC_PREFIX_RE = re.compile(r"^\s*([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\b")
 
 # If a service (Protect, Access) or a whole controller (UNAS, or the main
 # controller after an unexpected error) isn't answering when it starts, keep
@@ -740,6 +787,7 @@ NETWORK_DEVICE_EVENT_TRIGGERS = {
     "EVT_GW_Adopted":              "deviceAdopted",
     "EVT_GW_AutoReadopted":        "deviceAdopted",
     "EVT_GW_WANTransition":        "gatewayWanTransition",
+    "EVT_DM_CommitError":          "deviceConfigError",
 }
 
 # EVT_* -> Events.xml trigger id, for client-scoped events (routed by
@@ -774,7 +822,7 @@ _KNOWN_EVENT_KEYS = frozenset({
     # Building-to-building bridge
     "EVT_BB_ChannelChanged",
     # Dream Machine
-    "EVT_DM_Connected", "EVT_DM_Lost_Contact", "EVT_DM_Upgraded",
+    "EVT_DM_Connected", "EVT_DM_Lost_Contact", "EVT_DM_Upgraded", "EVT_DM_CommitError",
     # Gateway lifecycle
     "EVT_GW_Adopted", "EVT_GW_AutoReadopted", "EVT_GW_Configured",
     "EVT_GW_Connected", "EVT_GW_Deleted", "EVT_GW_Lost_Contact",
@@ -2331,19 +2379,26 @@ class UnifiDriveAPI:
     # Public API — Power actions
     # ------------------------------------------------------------------
 
+    def _power_command(self, path, what):
+        """Send a reboot or power-off. A command that could not be delivered, or that the UNAS refused, raises
+        (a refused connection, a timeout, a bad key, an HTTP error). A connection that drops AFTER the command
+        went out is what a restarting UNAS does, so that counts as sent: returns "no-reply" then, True otherwise.
+        (Before 3.12.37 every failure was reported as success, and a normal dropped connection as an error.)"""
+        try:
+            status, body = self._request("POST", path, expect_json=False)
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, http.client.BadStatusLine):
+            return "no-reply"
+        if status and (status < 200 or status >= 300):
+            raise UnifiAPIError(f"{what} failed: HTTP {status}: {body}")
+        return True
+
     def reboot(self):
         """Reboot the UNAS appliance."""
-        status, body = self._request_raw("POST", DRIVE_REBOOT_PATH)
-        if status and (status < 200 or status >= 300):
-            raise UnifiAPIError(f"Reboot failed: HTTP {status}: {body}")
-        return True
+        return self._power_command(DRIVE_REBOOT_PATH, "Reboot")
 
     def shutdown(self):
         """Power off the UNAS appliance."""
-        status, body = self._request_raw("POST", DRIVE_POWEROFF_PATH)
-        if status and (status < 200 or status >= 300):
-            raise UnifiAPIError(f"Shutdown failed: HTTP {status}: {body}")
-        return True
+        return self._power_command(DRIVE_POWEROFF_PATH, "Shutdown")
 
     # ------------------------------------------------------------------
     # Public API — Updates
@@ -3601,6 +3656,8 @@ class Plugin(indigo.PluginBase):
             self._setup_firewallpolicy_link(dev)
         elif type_id == "matterNode":
             self._setup_matternode_link(dev)
+        elif type_id == "vlanNetwork":
+            self._setup_vlannetwork_link(dev)
         elif type_id == "threadBorderRouter":
             self._setup_threadrouter_link(dev)
         elif type_id == "trafficRoute":
@@ -3697,6 +3754,7 @@ class Plugin(indigo.PluginBase):
                 "package_cameras":     {},
                 "matter_nodes":        {},
                 "thread_routers":      {},
+                "vlan_networks":       {},
                 "fan_device":           None,
                 "stats_interval_sec":   max(60, stats_interval),
                 "sanity_interval_sec":  max(0,  sanity_interval),  # 0 = off
@@ -4325,6 +4383,7 @@ class Plugin(indigo.PluginBase):
                 "package_cameras":     {},
                 "matter_nodes":        {},
                 "thread_routers":      {},
+                "vlan_networks":       {},
                 "is_drive_controller":  True,
             }
 
@@ -4448,6 +4507,8 @@ class Plugin(indigo.PluginBase):
                 self._setup_firewallpolicy_link(dev)
             elif type_id == "matterNode":
                 self._setup_matternode_link(dev)
+            elif type_id == "vlanNetwork":
+                self._setup_vlannetwork_link(dev)
             elif type_id == "threadBorderRouter":
                 self._setup_threadrouter_link(dev)
             elif type_id == "trafficRoute":
@@ -4677,6 +4738,122 @@ class Plugin(indigo.PluginBase):
 
         if was_healthy and not is_healthy:
             self._fire_trigger("matterNodeDroppedOffThread", dev)
+
+    # --- UniFi Networks / VLANs (read-only) ----------------------------------------------------
+
+    @staticmethod
+    def _vlan_network_values(net):
+        """The facts of one network record (`rest/networkconf`), read tolerantly: a key the controller does
+        not send leaves a blank or 0 rather than failing."""
+        purpose = str(net.get("purpose", "") or "")
+        try:
+            vlan_id = int(net.get("vlan")) if net.get("vlan") not in (None, "") else 0
+        except (TypeError, ValueError):
+            vlan_id = 0
+        if not vlan_id and purpose == "corporate" and not net.get("vlan_enabled", False):
+            vlan_id = 1                                          # the default, untagged LAN is VLAN 1
+        raw = str(net.get("ip_subnet", "") or "")
+        subnet, gateway = raw, ""
+        try:
+            iface = ipaddress.ip_interface(raw)                  # "10.0.1.1/24" -> network 10.0.1.0/24, gateway 10.0.1.1
+            subnet, gateway = str(iface.network), str(iface.ip)
+        except ValueError:
+            pass
+        if purpose == "vpn-client":
+            gateway = ""            # "10.5.0.2/16" on a VPN client network is this side's own tunnel address
+        start, stop = str(net.get("dhcpd_start") or ""), str(net.get("dhcpd_stop") or "")
+        return {
+            "name":    str(net.get("name") or "Unknown"),
+            "purpose": purpose,
+            "vlan_id": vlan_id,
+            "subnet":  subnet,
+            "gateway": gateway,
+            "enabled": bool(net.get("enabled", True)),
+            "dhcp":    bool(net.get("dhcpd_enabled", False)),
+            "range":   f"{start} - {stop}" if start and stop else "",
+            "guest":   purpose == "guest",
+            "vpn":     str(net.get("vpn_type", "") or ""),
+        }
+
+    @staticmethod
+    def _network_client_counts(api):
+        """Active clients per network, or None if the controller can't be asked (then the count is left alone)."""
+        try:
+            clients = api.get_clients()
+        except Exception:
+            return None
+        by_id, by_name = {}, {}
+        for c in clients if isinstance(clients, list) else []:
+            if not isinstance(c, dict):
+                continue
+            if c.get("network_id"):
+                by_id[c["network_id"]] = by_id.get(c["network_id"], 0) + 1
+            elif c.get("network"):
+                by_name[c["network"]] = by_name.get(c["network"], 0) + 1
+        return {"by_id": by_id, "by_name": by_name}
+
+    def _setup_vlannetwork_link(self, dev):
+        cid, controller = self._get_controller(dev)
+        network_id = dev.pluginProps.get("networkId", "")
+        if not controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
+            return
+        if "network_api" not in controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
+            return
+        if not network_id:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No network selected"}])
+            return
+        controller["vlan_networks"][network_id] = dev.id
+        self._update_vlannetwork_states(cid, network_id)
+
+    def _update_vlannetwork_states(self, controller_id, network_id, networks=None, counts=None):
+        """Refresh one network device. `networks` and `counts` are what the periodic refresh already fetched
+        for every device. Read-only: nothing here ever changes the network on the controller."""
+        controller = self.controllers.get(controller_id)
+        if not controller:
+            return
+        dev_id = controller.get("vlan_networks", {}).get(network_id)
+        if not dev_id or dev_id not in indigo.devices:
+            return
+        dev = indigo.devices[dev_id]
+        api = controller.get("network_api")
+        if not api:
+            return
+        if networks is None:
+            try:
+                networks = api.get_networks()
+            except Exception as e:
+                self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+                return
+        net = next((n for n in networks if isinstance(n, dict) and n.get("_id") == network_id), None)
+        if not net:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not found (deleted?)"}])
+            return
+        if counts is None:
+            counts = self._network_client_counts(api)
+        v = self._vlan_network_values(net)
+        states = [
+            {"key": "networkName",    "value": v["name"]},
+            {"key": "purpose",        "value": v["purpose"]},
+            {"key": "vlanId",         "value": v["vlan_id"]},
+            {"key": "subnet",         "value": v["subnet"]},
+            {"key": "gatewayAddress", "value": v["gateway"]},
+            {"key": "dhcpEnabled",    "value": v["dhcp"]},
+            {"key": "dhcpRange",      "value": v["range"]},
+            {"key": "isGuest",        "value": v["guest"]},
+            {"key": "vpnType",        "value": v["vpn"]},
+            {"key": "status",         "value": "enabled" if v["enabled"] else "disabled"},
+            {"key": "onOffState",     "value": v["enabled"], "uiValue": "Enabled" if v["enabled"] else "Disabled"},
+        ]
+        if counts is not None:
+            states.append({"key": "clientCount",
+                           "value": counts["by_id"].get(network_id, 0) + counts["by_name"].get(net.get("name"), 0)})
+        try:
+            self._apply_device_states(dev, states)
+        except Exception as e:
+            if self._debug:
+                self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
 
     def _setup_threadrouter_link(self, dev):
         cid, controller = self._get_controller(dev)
@@ -5183,12 +5360,55 @@ class Plugin(indigo.PluginBase):
                 return
             time.sleep(1)
 
+    def _auto_start_streams(self, controller, api, camera_id, dev, streams):
+        """The opt-in "Automatically start streams" setting: a camera with no stream at all gets high, medium and
+        low started, once, so its URL states fill in without running Enable RTSP Streaming camera by camera.
+
+        Cautious by design, because this changes things on the controller: a camera that already has any stream
+        is left exactly as it is, and is remembered, so switching streams off later is never undone; every camera
+        is started at most once (remembered in the plugin's settings, so it survives a restart); and a failed
+        attempt is not repeated for an hour (five minutes when Protect is rate-limiting). Returns the streams
+        to record, with any just started added."""
+        done = list(self.pluginPrefs.get("autoStreamsDone", []) or [])
+        if camera_id in done:
+            return streams
+        if any(streams.get(q) for q in ("high", "medium", "low", "package")):
+            self._remember_auto_stream(camera_id)
+            return streams
+        failed = controller.setdefault("rtsp_auto_failed", {})
+        if time.time() < failed.get(camera_id, 0):
+            return streams
+        try:
+            created = api.create_rtsps_streams(camera_id, list(RTSP_AUTO_QUALITIES))
+        except Exception as e:
+            limited = "HTTP 429" in str(e)
+            failed[camera_id] = time.time() + (RTSP_AUTO_RATE_LIMIT_SEC if limited else RTSP_AUTO_RETRY_SEC)
+            if limited:
+                self.logger.debug(f"{dev.name}: Protect is rate-limiting; will try starting its RTSP streams again soon")
+            else:
+                self.logger.warning(f"{dev.name}: could not start RTSP streams automatically ({e}); will try again later")
+            return streams
+        self._remember_auto_stream(camera_id)
+        created = created if isinstance(created, dict) else {}
+        got = [q for q in RTSP_AUTO_QUALITIES if created.get(q)]
+        self.logger.info(f"{dev.name}: started RTSP streams automatically ({', '.join(got) or 'none reported'})")
+        merged = dict(streams)
+        merged.update(created)
+        return merged
+
+    def _remember_auto_stream(self, camera_id):
+        done = list(self.pluginPrefs.get("autoStreamsDone", []) or [])
+        if camera_id not in done:
+            done.append(camera_id)
+            self.pluginPrefs["autoStreamsDone"] = done
+
     def _rtsp_sync_pass(self, controller_id):
         """One pass: read each linked camera's existing streams from Protect and copy the
         URLs into rtspUrlHigh / Medium / Low / Package.
 
         READ-ONLY: a GET per camera, never a create or delete - turning streams on or
-        off stays with the Enable / Disable RTSP Streaming actions. Before this, those
+        off stays with the Enable / Disable RTSP Streaming actions - unless the controller's
+        opt-in "Automatically start streams" setting is on (see _auto_start_streams). Before this, those
         states were only ever written by the Enable action, so anything that reset them
         (Indigo's state lists wiped by a bad install, a device re-created) left them blank
         for good even though the streams were still enabled in Protect - and anything
@@ -5206,6 +5426,8 @@ class Plugin(indigo.PluginBase):
         if not api:
             return
         pending = list(controller.get("cameras", {}).items())
+        cdev = controller.get("device")
+        auto_start = cdev is not None and _prop_true(cdev.pluginProps.get("autoStartStreams", False))
         total = with_streams = unread = retries = 0
         while pending and not self.stop_polling:
             remaining = []
@@ -5225,6 +5447,8 @@ class Plugin(indigo.PluginBase):
                         self.logger.debug(f"{dev.name}: RTSP stream read failed, URLs left as they were: {e}")
                     time.sleep(RTSP_SYNC_SPACING_SEC)
                     continue
+                if auto_start:
+                    streams = self._auto_start_streams(controller, api, camera_id, dev, streams)
                 urls = {q: streams.get(q) or "" for q in ("high", "medium", "low", "package")}
                 total += 1
                 with_streams += any(urls.values())
@@ -5547,7 +5771,7 @@ class Plugin(indigo.PluginBase):
         # (not per camera, not per tick). Before 3.12.23 an outage was silent -
         # the eventFeedLive state flipped but nothing was logged, so a dead feed
         # looked like a quiet house until someone noticed rings not registering.
-        prev_seen = controller.get("event_feed_live_seen")
+        prev_seen = controller.get("event_feed_live_seen") if events_ws is not None else None
         if prev_seen is not None and prev_seen != is_live:
             cdev = controller.get("device")
             cname = cdev.name if cdev is not None else "UniFi"
@@ -5558,7 +5782,12 @@ class Plugin(indigo.PluginBase):
                     f"{cname}: Protect event feed disconnected - doorbell rings, motion and "
                     f"detections won't register until it reconnects (retrying automatically)"
                 )
-        controller["event_feed_live_seen"] = is_live
+        if events_ws is not None:
+            controller["event_feed_live_seen"] = is_live
+        if not is_live:
+            controller.pop("detection_events", None)
+            controller.pop("detections_live", None)
+            controller.pop("smart_motion_events", None)
 
         live_driven_keys = [
             "motionDetected", "personDetected", "vehicleDetected", "packageDetected",
@@ -5607,8 +5836,9 @@ class Plugin(indigo.PluginBase):
         # Same "every tick, not gated" treatment as the door relock check
         # above - an event feed outage needs to be reflected immediately,
         # not after the next stats/sanity interval.
-        if controller.get("protect_events_ws") is not None:
-            self._check_event_feed_health(controller_id)
+        # Also while the feed doesn't exist: if Protect never connects after a restart, eventFeedLive must read
+        # False rather than whatever the last run left behind (it returns at once when there are no cameras).
+        self._check_event_feed_health(controller_id)
 
         # RTSP URLs: once as soon as Protect is up with cameras linked (it can connect late,
         # after a background retry, so don't wait for the 15-minute re-sync), then with each
@@ -5659,24 +5889,28 @@ class Plugin(indigo.PluginBase):
             return
         if now - controller.get("last_policy_refresh_at", 0) < POLICY_REFRESH_SEC:
             return
+        # (registry key, how to fetch the list, how to update one device from it, optional extra to fetch once)
         kinds = (
-            ("firewall_policies", api.get_firewall_policies, self._update_firewallpolicy_states),
-            ("traffic_routes",    api.get_traffic_routes,    self._update_trafficroute_states),
-            ("port_forwards",     api.get_port_forwards,     self._update_portforward_states),
+            ("firewall_policies", lambda: api.get_firewall_policies(), self._update_firewallpolicy_states, None),
+            ("traffic_routes",    lambda: api.get_traffic_routes(),    self._update_trafficroute_states,   None),
+            ("port_forwards",     lambda: api.get_port_forwards(),     self._update_portforward_states,    None),
+            ("vlan_networks",     lambda: api.get_networks(),          self._update_vlannetwork_states,
+             lambda: self._network_client_counts(api)),
         )
         registered = [k for k in kinds if controller.get(k[0])]
         if not registered:
             return
         controller["last_policy_refresh_at"] = now
-        for key, getter, updater in registered:
+        for key, getter, updater, extra in registered:
             try:
                 items = getter()
             except Exception as e:
                 self.logger.debug(f"Refresh of {key.replace('_', ' ')} failed: {e}")
                 continue
+            extras = (extra(),) if extra else ()
             for item_id in list(controller[key].keys()):
                 try:
-                    updater(controller_id, item_id, items)
+                    updater(controller_id, item_id, items, *extras)
                 except Exception as e:
                     self.logger.debug(f"Refresh of {key.replace('_', ' ')} {item_id} failed: {e}")
 
@@ -6003,6 +6237,11 @@ class Plugin(indigo.PluginBase):
 
         # Device-scoped: ap/gw/sw hold the device MAC depending on hardware class
         device_mac = (event.get("ap") or event.get("gw") or event.get("sw") or "").lower()
+        if not device_mac and key.startswith("EVT_DM_"):
+            # Device-manager events name their device only at the start of the message
+            # ("e0:63:da:5a:c5:51 There is a problem with applying the recent configuration ...").
+            m = _MAC_PREFIX_RE.match(msg)
+            device_mac = m.group(1).lower() if m else ""
         if device_mac and device_mac in controller.get("network_devices", {}):
             dev_id = controller["network_devices"][device_mac]
             if dev_id in indigo.devices:
@@ -6088,6 +6327,94 @@ class Plugin(indigo.PluginBase):
             if self._debug:
                 self.logger.debug(f"Protect devices WS handler error: {e}")
 
+    @staticmethod
+    def _smart_counts_as_motion(controller):
+        """The controller's opt-in "Smart detections count as motion" setting."""
+        cdev = controller.get("device") if controller else None
+        return cdev is not None and _prop_true(cdev.pluginProps.get("smartCountsAsMotion", False))
+
+    @staticmethod
+    def _motion_is_on(controller, cam_id, dev):
+        """Motion is already on for this camera: an event we are following is running, or the state is on
+        (the private fast path sets it without being tracked)."""
+        return bool(controller.get("detections_live", {}).get((cam_id, "_motion"))) \
+            or bool(dev.states.get("motionDetected", False))
+
+    def _smart_event_as_motion(self, controller, cam_id, dev, event_id, active, states, now_str):
+        """Opt-in: a smart detection also counts as motion, for a camera that sends a person or vehicle detection
+        without a plain motion event (so motionDetected and the motion trigger never fired). Built so one
+        occurrence is still one trigger:
+          - the trigger fires only when motion turns on from off, not when a motion event or another smart event
+            is already holding it on;
+          - a smart event holds motion on until it, and every other event holding it, has ended;
+          - if motion was already on from the fast path (which isn't tracked), the smart event leaves it alone, and
+            so doesn't switch it off early either."""
+        joined = controller.setdefault("smart_motion_events", set())
+        key = f"smart:{event_id}"
+        if active:
+            if event_id in joined:
+                return
+            was_on = self._motion_is_on(controller, cam_id, dev)
+            tracked = bool(controller.get("detections_live", {}).get((cam_id, "_motion")))
+            if was_on and not tracked:
+                return
+            joined.add(event_id)
+            self._track_detection(controller, cam_id, key, True, [], aggregate="_motion")
+            if not was_on:
+                states.append({"key": "motionDetected", "value": True})
+                states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
+                states.append({"key": "lastMotion", "value": now_str})
+                self._fire_trigger("motionDetected", dev)
+        elif event_id in joined:
+            joined.discard(event_id)
+            _, cleared = self._track_detection(controller, cam_id, key, False, [], aggregate="_motion")
+            if "_motion" in cleared:
+                states.append({"key": "motionDetected", "value": False})
+                states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
+
+    def _track_detection(self, controller, cam_id, event_id, active, detect_types, aggregate=None):
+        """What one motion / smart-detect / audio message changes, as (started, cleared) lists of types.
+
+        A type STARTS the first time it is seen in any message of an event (so one named only in a later update
+        still counts, and is reported once). It is CLEARED when the last event carrying it on that camera ends - an
+        event that ends while another of the same type is still running leaves it on. `aggregate` is a pseudo-type
+        ("_motion", "_audio") that starts with an event's first message whatever its types.
+
+        With no event id there is nothing to follow, so an active message does nothing and an end message clears
+        what it names - the behaviour before 3.12.37."""
+        types = [t for t in (detect_types or []) if isinstance(t, str)]
+        if not event_id:
+            return ([], types + ([aggregate] if aggregate else [])) if not active else ([], [])
+        events = controller.setdefault("detection_events", {})     # event id -> {"types": set of types seen so far}
+        live = controller.setdefault("detections_live", {})        # (camera id, type) -> {ids of events carrying it}
+        if len(events) > 500:                                      # an "end" that never arrived: don't grow forever
+            events.clear()
+            live.clear()
+        if active:
+            rec = events.get(event_id)
+            wanted = types
+            if rec is None:
+                rec = events[event_id] = {"types": set()}
+                wanted = ([aggregate] if aggregate else []) + types
+            started = [t for t in dict.fromkeys(wanted) if t not in rec["types"]]
+            for t in started:
+                rec["types"].add(t)
+                live.setdefault((cam_id, t), set()).add(event_id)
+            return started, []
+        rec = events.pop(event_id, None)
+        ended = set(rec["types"]) if rec else set()
+        ended.update(types)
+        if aggregate and rec is None:
+            ended.add(aggregate)
+        cleared = []
+        for t in sorted(ended):
+            ids = live.get((cam_id, t), set())
+            ids.discard(event_id)
+            if not ids:
+                live.pop((cam_id, t), None)
+                cleared.append(t)
+        return [], cleared
+
     def _on_protect_events_ws(self, controller_id, message):
         """Handle Protect Integration API event stream (motion, smart detect, doorbell).
 
@@ -6120,6 +6447,8 @@ class Plugin(indigo.PluginBase):
             event = message.get("item") or message.get("event") or message
             evt_type = event.get("type", "")
             cam_id   = event.get("device") or event.get("camera") or event.get("deviceId")
+            if isinstance(evt_type, str) and evt_type.startswith("sensor"):
+                self._capture_sensor_event(controller, event)
             if not cam_id or cam_id not in controller["cameras"]:
                 return
 
@@ -6194,91 +6523,84 @@ class Plugin(indigo.PluginBase):
                             f"[Protect event timing] motion on {dev.name}: "
                             f"skipped (fast path active) - not fired again here"
                         )
-                elif end is None:
-                    if is_new_event:
-                        if event_id:
+                else:
+                    # The first message for an event starts it; one with an end finishes it. Tracked per camera, so
+                    # that when two motion events overlap the state stays on until the LAST one has ended.
+                    # With "Smart detections count as motion" on, motion that is already on (from a smart detection,
+                    # or the fast path) doesn't fire the trigger a second time for the same occurrence.
+                    motion_was_on = self._smart_counts_as_motion(controller) and self._motion_is_on(controller, cam_id, dev)
+                    started, cleared = self._track_detection(
+                        controller, cam_id, event_id, end is None, [], aggregate="_motion")
+                    if event_id:
+                        if end is None:
                             active_events.add(event_id)
+                        else:
+                            active_events.discard(event_id)
+                    if "_motion" in started:
                         states.append({"key": "motionDetected", "value": True})
-                        # uiValue matches the same Detected/Clear
-                        # convention used for general-purpose Protect
-                        # sensors (3.11.0) - the camera is being used as a
-                        # motion sensor, same idea.
+                        # uiValue matches the same Detected/Clear convention used for general-purpose Protect
+                        # sensors (3.11.0) - the camera is being used as a motion sensor, same idea.
                         states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
                         states.append({"key": "lastMotion", "value": now_str})
-                        self._fire_trigger("motionDetected", dev)
-                    # else: interim "still active" update - state is
-                    # already correct, nothing to do
-                else:  # motion end
-                    if event_id:
-                        active_events.discard(event_id)
-                    states.append({"key": "motionDetected", "value": False})
-                    states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
+                        if not motion_was_on:
+                            self._fire_trigger("motionDetected", dev)
+                    if "_motion" in cleared:
+                        states.append({"key": "motionDetected", "value": False})
+                        states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
 
             elif evt_type in ("smartDetectZone", "smartDetectLine", "smartDetectLoiterZone"):
+                # Protect can name a detection type in a LATER update of the same event rather than the first
+                # message, and can have two events overlapping on one camera. _track_detection reports which
+                # types have just started (fire the state and trigger once) and which have truly ended.
                 detect_types = event.get("smartDetectTypes", []) or []
-                is_active    = end is None
-                if is_active and not is_new_event:
-                    pass  # interim "still active" update - already handled
-                else:
-                    if event_id:
-                        if is_active:
-                            active_events.add(event_id)
-                        else:
-                            active_events.discard(event_id)
-                    if "person" in detect_types:
-                        states.append({"key": "personDetected", "value": is_active})
-                        if is_active:
-                            states.append({"key": "lastPersonDetection", "value": now_str})
-                            self._fire_trigger("personDetected", dev)
-                    if "vehicle" in detect_types:
-                        states.append({"key": "vehicleDetected", "value": is_active})
-                        if is_active:
-                            self._fire_trigger("vehicleDetected", dev)
-                    if "package" in detect_types:
-                        states.append({"key": "packageDetected", "value": is_active})
-                        if is_active:
-                            self._fire_trigger("packageDetected", dev)
+                started, cleared = self._track_detection(controller, cam_id, event_id, end is None, detect_types)
+                if event_id:
+                    if end is None:
+                        active_events.add(event_id)
+                    else:
+                        active_events.discard(event_id)
+                for t in started:
+                    spec = SMART_DETECT_STATES.get(t)
+                    if spec:
+                        state_key, last_key, trigger_id = spec
+                        states.append({"key": state_key, "value": True})
+                        if last_key:
+                            states.append({"key": last_key, "value": now_str})
+                        self._fire_trigger(trigger_id, dev)
+                for t in cleared:
+                    spec = SMART_DETECT_STATES.get(t)
+                    if spec:
+                        states.append({"key": spec[0], "value": False})
+                if event_id and self._smart_counts_as_motion(controller):
+                    self._smart_event_as_motion(controller, cam_id, dev, event_id, end is None, states, now_str)
 
             elif evt_type == "smartAudioDetect":
-                # Confirmed official event (3.12.8) - same microphone every
-                # camera already has, no dedicated smoke/CO sensor hardware
-                # needed. Deliberately NOT folded into onOffState/motion -
-                # audio is a different signal (a camera picking up a sound
-                # elsewhere in the room isn't the same claim as the camera
-                # itself seeing motion), so it gets its own aggregate state
-                # instead of overloading the existing one.
+                # Confirmed official event (3.12.8) - same microphone every camera already has, no dedicated
+                # smoke/CO sensor hardware needed. Deliberately NOT folded into onOffState/motion - audio is a
+                # different signal (a camera picking up a sound elsewhere in the room isn't the same claim as
+                # the camera itself seeing motion), so it gets its own aggregate state. As above, a type can
+                # arrive in a later update, and events can overlap.
                 detect_types = event.get("smartDetectTypes", []) or []
-                is_active    = end is None
-                if is_active and not is_new_event:
-                    pass  # interim "still active" update - already handled
-                else:
-                    if event_id:
-                        if is_active:
-                            active_events.add(event_id)
-                        else:
-                            active_events.discard(event_id)
-                    states.append({"key": "audioDetected", "value": is_active})
-                    if is_active:
+                started, cleared = self._track_detection(
+                    controller, cam_id, event_id, end is None, detect_types, aggregate="_audio")
+                if event_id:
+                    if end is None:
+                        active_events.add(event_id)
+                    else:
+                        active_events.discard(event_id)
+                for t in started:
+                    if t == "_audio":
+                        states.append({"key": "audioDetected", "value": True})
                         states.append({"key": "lastAudio", "value": now_str})
-                    # (alrm_type, state key, trigger id) - alrm_type names
-                    # confirmed against the official smartDetectTypes enum
-                    # for this event, not guessed.
-                    audio_type_map = [
-                        ("alrmSmoke",      "smokeAlarmDetected",   "smokeAlarmDetected"),
-                        ("alrmCmonx",      "coAlarmDetected",      "coAlarmDetected"),
-                        ("alrmSiren",      "sirenDetected",        "sirenDetected"),
-                        ("alrmBabyCry",    "babyCryDetected",      "babyCryDetected"),
-                        ("alrmSpeak",      "speechDetected",       "speechDetected"),
-                        ("alrmBark",       "barkDetected",         "barkDetected"),
-                        ("alrmBurglar",    "burglarAlarmDetected", "burglarAlarmDetected"),
-                        ("alrmCarHorn",    "carHornDetected",      "carHornDetected"),
-                        ("alrmGlassBreak", "glassBreakDetected",   "glassBreakDetected"),
-                    ]
-                    for alrm_type, state_key, trigger_id in audio_type_map:
-                        if alrm_type in detect_types:
-                            states.append({"key": state_key, "value": is_active})
-                            if is_active:
-                                self._fire_trigger(trigger_id, dev)
+                    elif t in AUDIO_DETECT_STATES:
+                        state_key, trigger_id = AUDIO_DETECT_STATES[t]
+                        states.append({"key": state_key, "value": True})
+                        self._fire_trigger(trigger_id, dev)
+                for t in cleared:
+                    if t == "_audio":
+                        states.append({"key": "audioDetected", "value": False})
+                    elif t in AUDIO_DETECT_STATES:
+                        states.append({"key": AUDIO_DETECT_STATES[t][0], "value": False})
 
             elif evt_type == "ring":
                 # Protect sends more than one message for a single press
@@ -6786,6 +7108,55 @@ class Plugin(indigo.PluginBase):
     # State updates - Sensors (Protect Integration API)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _sensor_time(ts):
+        """A Protect timestamp (epoch milliseconds; seconds are tolerated) as local time, or now if it isn't one."""
+        try:
+            value = int(ts)
+            if 0 < value < 100_000_000_000:        # seconds, not milliseconds
+                value *= 1000
+            return datetime.fromtimestamp(value / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError, OverflowError, OSError):
+            return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _sensor_capture_enabled(self, controller):
+        cdev = controller.get("device") if controller else None
+        return cdev is not None and _prop_true(cdev.pluginProps.get("captureSensorData", False))
+
+    def _capture_sensor_data(self, controller, dev, sensor):
+        """Opt-in diagnostics ("Capture Protect sensor data" on the controller dialog): log what a real sensor
+        reports, so the fields can be checked against a real sensor and a leak/alarm's behaviour seen as it
+        happens. Only whitelisted, non-identifying fields are logged: the first time a sensor is seen, which fields
+        its record has and their values; after that one line for each change, before and after."""
+        if not self._sensor_capture_enabled(controller):
+            return
+        snap = {k: sensor.get(k) for k in SENSOR_CAPTURE_FIELDS if k in sensor}
+        battery = sensor.get("batteryStatus")
+        if isinstance(battery, dict):
+            snap["battery"] = f"{battery.get('percentage')}%" + (" low" if battery.get("isLow") else "")
+        stats = sensor.get("stats")
+        if isinstance(stats, dict):
+            for key in ("temperature", "humidity", "light"):
+                reading = stats.get(key)
+                if isinstance(reading, dict):
+                    snap[key] = f"{reading.get('value')} ({reading.get('status')})"
+        last = controller.setdefault("sensor_capture_last", {})
+        prev = last.get(dev.id)
+        last[dev.id] = snap
+        if prev is None:
+            self.logger.info(f"[Sensor capture] {dev.name}: first record - fields present: {sorted(sensor)}")
+            self.logger.info(f"[Sensor capture] {dev.name}: {json.dumps(snap, default=str)}")
+            return
+        changes = [f"{k}: {prev.get(k)!r} -> {snap.get(k)!r}" for k in snap if prev.get(k) != snap.get(k)]
+        if changes:
+            self.logger.info(f"[Sensor capture] {dev.name}: " + "; ".join(changes))
+
+    def _capture_sensor_event(self, controller, event):
+        """The same capture for Protect's sensor event messages (sensorMotion, sensorAlarm ...), which the plugin
+        doesn't otherwise use: logged whole, with anything secret hidden."""
+        if self._sensor_capture_enabled(controller):
+            self.logger.info(f"[Sensor capture] event: {json.dumps(redact_payload(event), default=str)}")
+
     def _update_sensor_states(self, controller_id, sensor_id, refresh=True):
         try:
             controller = self.controllers.get(controller_id)
@@ -6802,6 +7173,7 @@ class Plugin(indigo.PluginBase):
             if not dev_id or dev_id not in indigo.devices:
                 return
             dev = indigo.devices[dev_id]
+            self._capture_sensor_data(controller, dev, sensor)
 
             # Track prev for triggers
             prev_motion  = dev.states.get("motionDetected", False)
@@ -6834,24 +7206,33 @@ class Plugin(indigo.PluginBase):
                 else:
                     states.append({"key": "batteryStatus", "value": "OK"})
 
-            # Motion sensor
+            # Motion. The official sensor record (Protect Integration API, "Get all sensors") has a boolean
+            # isMotionDetected and a motionDetectedAt timestamp. Before 3.12.38 this read stats.motion.isTriggered,
+            # which is not in the record, so a sensor's motion never registered.
             stats = sensor.get("stats") or {}
-            motion_stats = stats.get("motion", {}) if isinstance(stats, dict) else {}
-            motion_active = bool(motion_stats.get("isTriggered", False))
+            motion_active = bool(sensor.get("isMotionDetected", False))
             states.append({"key": "motionDetected", "value": motion_active})
             if motion_active:
-                states.append({"key": "lastMotion",
-                               "value": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+                states.append({"key": "lastMotion", "value": self._sensor_time(sensor.get("motionDetectedAt"))})
 
             # Contact (open/close)
             is_opened = bool(sensor.get("isOpened", False))
             states.append({"key": "isOpened", "value": is_opened})
 
-            # Alarm (used below for leak sensors - this is the only
-            # "triggered" signal available for them)
-            alarm_stats  = stats.get("alarm", {}) if isinstance(stats, dict) else {}
-            alarm_active = bool(alarm_stats.get("isTriggered", False))
-            states.append({"key": "alarmActive", "value": alarm_active})
+            # Alarm, leak and tamper. The official fields are timestamps, null when never seen: alarmTriggeredAt
+            # (smoke or CO alarm), leakDetectedAt and externalLeakDetectedAt (water), tamperingDetectedAt. Each is
+            # read as active while it is set (a 0 or null is not). The spec doesn't say WHEN the controller clears
+            # them again - the "Capture Protect sensor data" setting records that on a real sensor - so until that is
+            # known an alarm or leak can read active until it is acknowledged in the Protect app. alarmActive covers
+            # smoke/CO and water, as it did for leak sensors before; leakDetected and tamperDetected are separate.
+            # (Before 3.12.38 this read stats.alarm.isTriggered, which is not in the record: nothing ever registered.)
+            smoke_active  = bool(sensor.get("alarmTriggeredAt"))
+            leak_active   = bool(sensor.get("leakDetectedAt") or sensor.get("externalLeakDetectedAt"))
+            tamper_active = bool(sensor.get("tamperingDetectedAt"))
+            alarm_active  = smoke_active or leak_active
+            states.append({"key": "alarmActive",    "value": alarm_active})
+            states.append({"key": "leakDetected",   "value": leak_active})
+            states.append({"key": "tamperDetected", "value": tamper_active})
 
             # onOffState reflects whatever this specific sensor is actually
             # for, confirmed against the official sensorMountType enum
@@ -6871,7 +7252,7 @@ class Plugin(indigo.PluginBase):
             if primary_override == "contact":
                 onoff_value, onoff_ui = is_opened, ("Open" if is_opened else "Closed")
             elif primary_override == "leak":
-                onoff_value, onoff_ui = alarm_active, ("Wet" if alarm_active else "Dry")
+                onoff_value, onoff_ui = leak_active, ("Wet" if leak_active else "Dry")
             elif primary_override == "motion":
                 onoff_value, onoff_ui = motion_active, ("Detected" if motion_active else "Clear")
             elif primary_override == "alarm":
@@ -6879,7 +7260,7 @@ class Plugin(indigo.PluginBase):
             elif mount_type in ("door", "window", "garage"):
                 onoff_value, onoff_ui = is_opened, ("Open" if is_opened else "Closed")
             elif mount_type == "leak":
-                onoff_value, onoff_ui = alarm_active, ("Wet" if alarm_active else "Dry")
+                onoff_value, onoff_ui = leak_active, ("Wet" if leak_active else "Dry")
             else:
                 onoff_value, onoff_ui = motion_active, ("Detected" if motion_active else "Clear")
             states.append({"key": "onOffState", "value": onoff_value, "uiValue": onoff_ui})
@@ -8695,6 +9076,7 @@ class Plugin(indigo.PluginBase):
         "wlanDevice":           ("wlanId",         "WLAN"),
         "alarmProfile":         ("armProfileId",   "arm profile"),
         "matterNode":           ("nodeId",         "Matter node"),
+        "vlanNetwork":          ("networkId",      "network"),
         "threadBorderRouter":   ("routerMac",      "Thread border router"),
     }
 
@@ -8870,6 +9252,25 @@ class Plugin(indigo.PluginBase):
                     f"{(valuesDict or {}).get('controllerId')!r}, connected controllers: {len(self.controllers)})")
         except Exception as e:
             self.logger.debug(f"getFirewallPolicyList error: {e}")
+        if not out:
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
+        return out
+
+    def getNetworkConfList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Dynamic menu: the networks (VLANs, guest and VPN networks) on the selected controller; the WAN
+        side is left out."""
+        out = []
+        try:
+            controller = self.controllers.get(self._dialog_controller_id(valuesDict))
+            if controller and "network_api" in controller:
+                for n in controller["network_api"].get_networks():
+                    if not isinstance(n, dict) or n.get("purpose") == "wan" or not n.get("_id"):
+                        continue
+                    v = self._vlan_network_values(n)
+                    label = f"{v['name']} (VLAN {v['vlan_id']})" if v["vlan_id"] else v["name"]
+                    out.append((str(n["_id"]), label))
+        except Exception as e:
+            self.logger.debug(f"getNetworkConfList error: {e}")
         if not out:
             out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
         return out
@@ -9205,6 +9606,8 @@ class Plugin(indigo.PluginBase):
             key_pairs = [("armProfileId", props["armProfileId"])]
         elif "parentCameraId" in props:
             key_pairs = [("parentCameraId", props["parentCameraId"])]
+        elif "networkId" in props:
+            key_pairs = [("networkId", props["networkId"])]
         elif "nodeId" in props:
             key_pairs = [("nodeId", props["nodeId"])]
         elif "routerMac" in props:
@@ -9511,6 +9914,31 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"Matter node discovery: {created} new device(s) created, {len(nodes)} total")
         except Exception as e:
             self.logger.error(f"Error discovering Matter nodes: {e}")
+        return valuesDict
+
+    def createVlanNetworkDevices(self, valuesDict, typeId, devId):
+        """Create a read-only device for every network (VLAN, guest and VPN networks) on the controller. The
+        WAN side is skipped."""
+        try:
+            controller_id = self._dialog_controller_id(valuesDict, devId)
+            controller    = self.controllers.get(controller_id)
+            if not controller or "network_api" not in controller:
+                self.logger.error("Cannot discover networks: Network not connected")
+                return valuesDict
+            networks = [n for n in controller["network_api"].get_networks()
+                        if isinstance(n, dict) and n.get("_id") and n.get("purpose") != "wan"]
+            created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
+            for n in networks:
+                name = self._vlan_network_values(n)["name"]
+                props = {"controllerId": str(controller_id), "networkId": str(n["_id"])}
+                new_dev = self._create_or_skip(self._affix_name(f"Network: {name}", valuesDict), "vlanNetwork", props, folder=folder_id)
+                if new_dev:
+                    created += 1
+                    self.logger.info(f"Created network device: {new_dev.name}")
+            self.logger.info(f"Network discovery: {created} new device(s) created, {len(networks)} total")
+        except Exception as e:
+            self.logger.error(f"Error discovering networks: {e}")
         return valuesDict
 
     def createThreadBorderRouterDevices(self, valuesDict, typeId, devId):
@@ -10755,6 +11183,33 @@ class Plugin(indigo.PluginBase):
                 self.logger.error(traceback.format_exc())
         return valuesDict
 
+    def dumpVlanNetworkPayload(self, valuesDict, typeId, devId):
+        """Diagnostic button: log this network's raw record. Keys, passphrases and the private/pre-shared keys
+        of a VPN network are hidden, even here."""
+        try:
+            name = indigo.devices[devId].name if devId in indigo.devices else "this network"
+            controller = self.controllers.get(self._dialog_controller_id(valuesDict))
+            if not controller or "network_api" not in controller:
+                self.logger.error(f"{name}: Cannot dump payload - Network not connected")
+                return valuesDict
+            network_id = valuesDict.get("networkId", "")
+            if str(network_id or "") in ("", LIST_ID_NONE):
+                self.logger.warning(f"{name}: No network is selected - pick one first")
+                return valuesDict
+            self.logger.info(f"{name}: Fetching current network payload…")
+            net = next((n for n in controller["network_api"].get_networks()
+                        if isinstance(n, dict) and n.get("_id") == network_id), None)
+            if not net:
+                self.logger.error(f"{name}: Network not found on controller (networkId={network_id})")
+                return valuesDict
+            self.logger.info(f"[{name}] Raw network payload ({len(net)} top-level keys, purpose={net.get('purpose', '?')}):\n"
+                             f"{json.dumps(redact_payload(net), default=str, indent=2)}")
+        except Exception as e:
+            self.logger.error(f"dumpVlanNetworkPayload error: {e}")
+            if self._debug:
+                self.logger.error(traceback.format_exc())
+        return valuesDict
+
     def dumpMatterNodePayload(self, valuesDict, typeId, devId):
         """Diagnostic button: fetch this node's current raw payload and
         log it in full - `setup_code` (the pairing code) is always
@@ -11152,8 +11607,10 @@ class Plugin(indigo.PluginBase):
             self.logger.error(f"{name}: Cannot reboot — UNAS not connected")
             return
         try:
-            controller["drive_api"].reboot()
-            self.logger.info(f"{dev.name}: Reboot command sent")
+            result = controller["drive_api"].reboot()
+            self.logger.info(f"{dev.name}: Reboot command sent"
+                             + (" (the UNAS closed the connection without replying, as it does while restarting)"
+                                if result == "no-reply" else ""))
             try:
                 self._apply_device_states(dev, [{"key": "status", "value": "Rebooting…"}])
             except Exception:
@@ -11170,8 +11627,10 @@ class Plugin(indigo.PluginBase):
             self.logger.error(f"{name}: Cannot shutdown — UNAS not connected")
             return
         try:
-            controller["drive_api"].shutdown()
-            self.logger.info(f"{dev.name}: Shutdown command sent")
+            result = controller["drive_api"].shutdown()
+            self.logger.info(f"{dev.name}: Shutdown command sent"
+                             + (" (the UNAS closed the connection without replying, as it does while powering off)"
+                                if result == "no-reply" else ""))
             try:
                 self._apply_device_states(dev, [{"key": "status", "value": "Shutting down…"}])
             except Exception:
@@ -12108,6 +12567,15 @@ class Plugin(indigo.PluginBase):
             self.createAlarmProfileDevices(action.props, "alarmProfile", cid)
         except Exception as e:
             self.logger.error(f"menuDiscoverAlarmProfiles error: {e}")
+            if self._debug:
+                self.logger.error(traceback.format_exc())
+
+    def menuDiscoverVlanNetworks(self, action):
+        try:
+            cid = int(action.props.get("controllerId", 0))
+            self.createVlanNetworkDevices(action.props, "vlanNetwork", cid)
+        except Exception as e:
+            self.logger.error(f"menuDiscoverVlanNetworks error: {e}")
             if self._debug:
                 self.logger.error(traceback.format_exc())
 

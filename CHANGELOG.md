@@ -4,6 +4,114 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.39] - Opt-in: smart detections count as motion
+
+*3.12.36, 3.12.37 and 3.12.38 were built one after another and never released on their own: this release contains
+all of them, and their entries follow.*
+
+- **New controller tick-box, "Smart detections count as motion" (off by default).** A Protect camera reports plain
+  motion and smart detections (person, vehicle, package ...) as separate events, and sometimes sends only the smart one -
+  for example a camera set to react only to people - so `motionDetected` and the motion trigger never fired for a
+  person who was clearly there (issue #2). With the setting on, a smart detection also switches motion on, and
+  switches it off again when the detection ends. One occurrence is still ONE trigger, even though the camera reports
+  both kinds of event: the motion trigger fires only when motion turns on from off, not when a motion event or another
+  smart detection is already holding it on (and plain motion events that overlap are one trigger too, while the setting
+  is on). Motion stays on until the last event holding it has ended. If motion was already on from the private fast
+  path, a smart detection leaves it alone and does not switch it off early. Audio detections never count as motion.
+  With the setting off, nothing changes: every new motion event still fires, and smart detections never touch motion.
+- Tests: 487 pass (470 from 3.12.38 + 17 new).
+
+## [3.12.38] - Protect sensors read the right fields; opt-in sensor data capture
+
+- **A Protect sensor's motion, leak and alarm now register.** The plugin read `stats.motion.isTriggered` and
+  `stats.alarm.isTriggered`, which are not in a sensor's record, so a sensor's motion always read Clear, a leak
+  sensor always Dry, a smoke/CO alarm never triggered, and the sensor triggers (Motion Detected, Alarm Triggered)
+  never fired. (Open/closed, battery, temperature, humidity and light were already right.) They come from the code the
+  repository started with, not from any contributor's pull request. The names are now taken from Ubiquiti's published
+  Protect API (the "Get all sensors" schema): motion from the boolean `isMotionDetected` (with `lastMotion` from
+  `motionDetectedAt`); a smoke or CO alarm from `alarmTriggeredAt`; water from `leakDetectedAt` or
+  `externalLeakDetectedAt`; tamper from `tamperingDetectedAt`. A timestamp that is null or 0 means it has not happened.
+- **Two new sensor states, `leakDetected` and `tamperDetected`.** `alarmActive` covers a smoke/CO alarm and water, as it
+  did for leak sensors before; a leak sensor's on/off state reads Wet or Dry from the leak fields.
+- **Not yet known: when the controller clears an alarm or leak timestamp.** The schema doesn't say. Until it is seen on
+  a real sensor, a leak or alarm may read active until it is acknowledged in the Protect app. That is why the next item
+  exists.
+- **New opt-in diagnostic: "Capture Protect sensor data"** (a tick-box on the controller dialog, off by default). It logs
+  which fields each sensor's record has and their values the first time it is seen, then a line for every change
+  (before and after), plus Protect's sensor event messages (`sensorMotion`, `sensorAlarm` ...), which the plugin doesn't
+  otherwise use. Only whitelisted, non-identifying fields are logged. Switch it on for someone who owns Protect sensors,
+  have them open a door, walk past, or run a leak or alarm test, and send the Event Log lines containing
+  "[Sensor capture]": that shows exactly how the fields behave, including how a leak clears.
+- Tests: 470 pass (445 from 3.12.37 + 25 new). On the 3.12.37 code, 22 of the 25 new tests fail; the other three check
+  what already worked (door sensors, battery and temperature, and capture being off by default).
+
+## [3.12.37] - Auto-start streams (opt-in), Protect detection fixes, UNAS power commands, a configuration-error trigger
+
+- **Automatically start streams (new, off by default).** A tick-box on the controller dialog. When a camera that has
+  an Indigo device has no RTSP stream in Protect, the plugin starts high, medium and low for it, once, so its stream
+  URL states fill in without running Enable RTSP Streaming camera by camera. It runs inside the existing RTSP sync,
+  about every 15 minutes. It is deliberately cautious, because it changes the camera's settings in Protect: a camera
+  with any stream already is left exactly as it is and remembered, so a stream you switch off later is never switched
+  back on; each camera is started at most once (remembered in the plugin's settings, so a restart doesn't repeat it);
+  and a failed attempt is retried after an hour (five minutes when Protect is rate-limiting). Read-only mode doesn't
+  cover Protect, so it doesn't stop this: leave the tick-box off if you don't want it.
+- **Protect detections that name their type late, and overlapping events** (issue #2, review by simons-plugins).
+  Protect can name a smart-detect or audio type (person, smoke alarm, speech ...) in a LATER update of an event rather
+  than its first message; the plugin only read the first, so the state and trigger never fired, and the end message
+  then switched it off. Types are now tracked per event: each starts once, whenever it first appears. And when two
+  events of one type overlap on a camera - motion, a person, a smoke alarm - the state now stays on until the LAST
+  one ends, where the first "end" used to switch it off. Each new event still fires its trigger, as before.
+- **`eventFeedLive` after a restart.** If Protect never connected after a restart, a stale "live" from the previous run
+  survived, because the check only ran once the event feed existed. It now runs regardless, so the flag (and the
+  motion/detection states it forces off) is correct. A real drop also forgets what was being tracked.
+- **UNAS Reboot and Shutdown now report honestly.** Every failure - a refused connection, a timeout, an HTTP 500 - was
+  treated as success, so Indigo said "Reboot command sent" for a command that never arrived. They now raise an error.
+  The opposite also happened: the UNAS dropping the connection while it restarts (which is normal) was logged as an
+  error; that is now reported as sent, noting the missing reply. A wrong API key was already reported.
+- **New trigger: Network Device: Configuration Error.** Your controller sends `EVT_DM_CommitError` ("There is a problem
+  with applying the recent configuration") when it cannot apply a change to a device; it was the one event type seen in
+  a month of logs that the plugin ignored. The device is named at the start of the message, so it is routed to that
+  device (its Last Event states are set) and the trigger fires for it.
+- **Clearer action names.** "Discover WLANs" is now **Discover Wi-Fi Networks (SSIDs)** and "Discover Networks (VLANs)"
+  is now **Discover Networks / VLANs (wired and VPN)** - they were one letter apart in the action picker and easy to
+  confuse. Their ids are unchanged, so saved action groups keep working.
+- Not changed, from the same review: making `paramiko` optional (it would break UNAS fan control for anyone relying on
+  it), a separate `protect_events.py` module, the sensor polling field names (can't be checked without a Protect
+  sensor), and making smart detections set motion (it would fire the motion trigger twice).
+- Tests: 445 pass (390 from 3.12.36 + 55 new). On the 3.12.36 code, 36 of the 55 new tests fail; the rest check
+  behaviour that was already right.
+
+## [3.12.36] - A read-only device for each network and VLAN
+
+Requested in issue #11 ("can it track VLANs? ... WireGuard VPN, One-Click VPN").
+
+- **New device type: UniFi Network (VLAN).** One read-only device per network on the controller: the default LAN,
+  VLANs, guest networks and VPN networks (the WAN side is left out). States: `networkName`, `purpose` (corporate,
+  guest, remote-user-vpn ...), `vlanId`, `subnet` (e.g. 10.0.9.0/24), `gatewayAddress`, `dhcpEnabled`, `dhcpRange`,
+  `isGuest`, `vpnType` (e.g. wireguard-server), `clientCount` (active clients on it), `status`, and the native on/off
+  state, which reads Enabled or Disabled. The default untagged LAN is VLAN 1; a network the controller gives no VLAN
+  (a VPN network) reports 0. Create them all with **Actions > UniFi > Discover Networks / VLANs (wired and VPN)**, or one at a time
+  with New Device > UniFi > UniFi Network (VLAN). They refresh about once a minute through the same shared refresh
+  as policies, routes and port forwards: one request for the network list and one for the active clients, however
+  many network devices there are.
+- **Read-only on purpose.** It never changes a network: switching one off would cut off everything on it. (If an
+  enable/disable control is wanted, it belongs behind the plugin's read-only mode, like the other controls.)
+- **"Dump Device Payload to Log"** works on it. Checked against three real records from a controller (a VLAN, a
+  WireGuard server and a WireGuard VPN client): the field names and values read correctly. A VPN client network's
+  `ip_subnet` (e.g. 10.5.0.2/16) is the router's own end of the tunnel, so its `gatewayAddress` is left blank.
+  A VPN server has no DHCP flag, so `dhcpEnabled` is off and `dhcpRange` is its client address pool.
+- **Dumps now hide secrets that sit inside text, not only secrets under a secret-looking key name.** That real
+  WireGuard VPN client network stores its whole configuration file as one string, with a `PrivateKey = ...` line,
+  under the harmless name `wireguard_client_configuration_file`, and the filter let it through. It now hides
+  `PrivateKey` and `PresharedKey` lines, PEM private-key blocks (certificates are left alone) and
+  `password=` / `secret:` / `token=` / `psk=` assignments inside any text value, in every dump button and the debug
+  dump, and leaves the harmless lines (address, endpoint, public key) readable for diagnosis. Public keys
+  (`wireguard_public_key`) are no longer hidden - they are not secrets. The network dump only exists from this
+  release, so no earlier release could print that field.
+- Tests: 390 pass (338 from 3.12.35 + 52 new). Without the new code, 35 of the 36 network tests fail, and 11 of the
+  15 secret-hiding and real-record tests fail on the build before the fix; an existing test that every device type
+  refuses a "(none found)" selection now covers the new device too.
+
 ## [3.12.35] - New-client alerts, a folder for auto-created clients, and dialog buttons that don't time out
 
 All three come from one user's requests (issue #11).
