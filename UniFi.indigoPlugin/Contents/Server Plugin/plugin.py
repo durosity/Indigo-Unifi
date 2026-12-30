@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.43
+# Version: 3.12.52
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -74,7 +74,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.43"
+PLUGIN_VERSION       = "3.12.52"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -127,6 +127,9 @@ RTSP_SYNC_RETRY_SEC          = 60
 RTSP_SYNC_MAX_RETRIES        = 3
 # Opt-in "Automatically start streams": the qualities started for a camera that has none, and how long to
 # leave a camera alone after a failed attempt (a short wait when Protect is rate-limiting).
+# Cameras link as Indigo starts its devices, in no fixed order, so the first RTSP check (which runs as soon as one camera is linked)
+# may see only some of them. Another check runs once no camera has linked for this long.
+RTSP_SETTLE_SEC              = 20
 RTSP_AUTO_QUALITIES          = ("high", "medium", "low")
 RTSP_AUTO_RETRY_SEC          = 3600
 RTSP_AUTO_RATE_LIMIT_SEC     = 300
@@ -135,6 +138,13 @@ RTSP_AUTO_RATE_LIMIT_SEC     = 300
 # The plugin never disables one: it is the router, and a disabled gateway is drawn greyed
 # out in UniFi Network. See Plugin._refuse_to_disable_gateway.
 GATEWAY_DEVICE_TYPES         = frozenset({"udm", "ugw", "uxg", "ucg"})
+# The only networks the plugin will ever switch on or off: VPN servers and VPN client connections (the two kinds seen on
+# a real controller). A normal LAN, a guest network or a WAN is never switched, whatever calls it.
+VPN_NETWORK_PURPOSES         = frozenset({"remote-user-vpn", "vpn-client"})
+# The ordinary networks a "UniFi Network Switch" device may switch on or off (a LAN or VLAN, a guest network). Never a WAN,
+# never a network with an unrecognised purpose, and never a network Indigo or the controller is reached over (see
+# Plugin._connection_conflict).
+LAN_NETWORK_PURPOSES         = frozenset({"corporate", "guest"})
 
 # Firewall policy / traffic route / port forward devices are refreshed from the controller this
 # often (one request per kind, shared by every device of that kind), so hit counts, and changes
@@ -253,6 +263,7 @@ def background_button(fn):
 SQL_IGNORE = {
     "firewallPolicy": "hits,hitsSinceLastCheck,lastHit,lastHitEpoch",
     "wanConnection": "rxMbps,txMbps",
+    "vpnNetwork":    "rxKbps,txKbps",
     "unifiController": "newClientName,newClientMac,newClientIp,newClientNetwork,newClientVendor,"
                        "newClientTime,newClientIsGuest,newClientIsNew",
 }
@@ -260,6 +271,21 @@ SQL_IGNORE = {
 # "Client: New Client Seen". A client with no Indigo device that connects is reported through states on the
 # controller device, and alerts are spaced NEW_CLIENT_SPACING_SEC apart so that a trigger's action reads the
 # states of its own client. A client the controller first saw within NEW_CLIENT_RECENT_SEC is "new to the network".
+# "Capture controller messages" (opt-in diagnostic): the controller's WebSocket message types the plugin acts on. Anything else
+# is logged, a few samples of each, so what the controller really sends (a VPN connecting, a speed test, a Wi-Fi change ...)
+# can be seen before anything is built on it.
+NETWORK_WS_HANDLED      = frozenset({"device:update", "device:sync", "sta:connect", "sta:disconnect", "sta:sync",
+                                     "device-port:update", "device-port:sync", "events", "alert",
+                                     "wlanconf:sync", "vpn-connection:sync", "speed-test:update"})
+SPEEDTEST_WATCH_SEC     = 90      # how long after "Run Speed Test" a missing result is reported as "probably didn't start"
+# After the first MESSAGE_CAPTURE_SAMPLES of a type, the latest one is kept and logged once messages of that type stop for
+# MESSAGE_CAPTURE_QUIET_SEC (at most MESSAGE_CAPTURE_MAX_FLUSHES times per type per run) - so the END of a burst, such as a speed
+# test's final result, is recorded and not just its start.
+MESSAGE_CAPTURE_QUIET_SEC   = 5
+MESSAGE_CAPTURE_MAX_FLUSHES = 10
+MESSAGE_CAPTURE_SAMPLES = 3
+MESSAGE_CAPTURE_CHARS   = 4000
+MESSAGE_CAPTURE_COUNTS  = (10, 100, 1000, 10000)
 WAN_REFRESH_DELAY_SEC   = 3.0     # after a failover event, give the controller a moment to update its record
 WAN_NAMES_TTL_SEC       = 600     # how long the connections' names (from the network list) are kept
 NEW_CLIENT_SPACING_SEC  = 1.5
@@ -1161,6 +1187,23 @@ class UnifiNetworkAPI:
         result = self._legacy_request("GET", f"/proxy/network/api/s/{self.site}/rest/portforward")
         return result.get("data", []) if isinstance(result, dict) else []
 
+    def set_network_enabled(self, network_id, enabled, allowed_purposes=None):
+        """[LEGACY] Switch a network on or off. Same full-record update as set_wlan_enabled. By default only a VPN network
+        (a VPN server or a VPN connection) can be switched; a caller that has its own safeguards may allow other purposes
+        (the ordinary networks) explicitly. Anything not allowed is refused here, so a mistake elsewhere can never disconnect
+        a LAN, and a WAN or an unrecognised network can never be switched at all."""
+        allowed = VPN_NETWORK_PURPOSES if allowed_purposes is None else frozenset(allowed_purposes)
+        nets = self.get_networks()
+        net = next((n for n in nets if isinstance(n, dict) and n.get("_id") == network_id), None)
+        if not net:
+            raise UnifiAPIError(f"Network {network_id} not found")
+        if net.get("purpose") not in allowed:
+            what = "VPN networks" if allowed == VPN_NETWORK_PURPOSES else f"networks of purpose {', '.join(sorted(allowed))}"
+            raise UnifiAPIError(f"Refusing to switch '{net.get('name', network_id)}' ({net.get('purpose') or 'unknown purpose'}): "
+                                f"only {what} can be switched on or off")
+        net["enabled"] = bool(enabled)
+        return self._legacy_request("PUT", f"/proxy/network/api/s/{self.site}/rest/networkconf/{network_id}", data=net)
+
     def set_port_forward_enabled(self, forward_id, enabled):
         """[LEGACY] Enable/disable a port forward rule. Same full-record-
         update pattern as set_wlan_enabled."""
@@ -1187,7 +1230,7 @@ class UnifiNetworkAPI:
         own predefined policies alongside any user-created ones."""
         result = self._legacy_request("GET", f"/proxy/network/v2/api/site/{self.site}/firewall-policies")
         if not isinstance(result, list) and self.logger:
-            self.logger.debug(f"Firewall policies: expected a list, got {type(result).__name__}: {str(result)[:300]}")
+            self.logger.debug(f"Firewall policies: expected a list, got {type(result).__name__}: {str(redact_payload(result))[:300]}")
         return result if isinstance(result, list) else []
 
     def set_firewall_policy_enabled(self, policy_id, enabled):
@@ -1288,6 +1331,14 @@ class UnifiNetworkAPI:
         # Keep legacy for now; promote when we add an integration device cache.
         return self._legacy_request("POST", f"/proxy/network/api/s/{self.site}/cmd/devmgr",
                                     data={"cmd": "restart", "mac": mac})
+
+    def run_speed_test(self, interface_name=None):
+        """[LEGACY] Ask the gateway to run a speed test (the same `cmd/devmgr` family as restart and locate). The exact request the
+        UniFi app sends was not seen, so the plugin checks for the controller's own speed-test messages afterwards."""
+        body = {"cmd": "speedtest"}
+        if interface_name:
+            body["interface_name"] = interface_name
+        return self._legacy_request("POST", f"/proxy/network/api/s/{self.site}/cmd/devmgr", data=body)
 
     def locate_device(self, mac, enabled=True):
         """[LEGACY] Flash device LEDs."""
@@ -3698,6 +3749,10 @@ class Plugin(indigo.PluginBase):
             self._setup_matternode_link(dev)
         elif type_id == "vlanNetwork":
             self._setup_vlannetwork_link(dev)
+        elif type_id == "vpnNetwork":
+            self._setup_vlannetwork_link(dev)
+        elif type_id == "networkSwitch":
+            self._setup_vlannetwork_link(dev)
         elif type_id == "wanConnection":
             self._setup_wan_link(dev)
         elif type_id == "threadBorderRouter":
@@ -4553,6 +4608,10 @@ class Plugin(indigo.PluginBase):
                 self._setup_matternode_link(dev)
             elif type_id == "vlanNetwork":
                 self._setup_vlannetwork_link(dev)
+            elif type_id == "vpnNetwork":
+                self._setup_vlannetwork_link(dev)
+            elif type_id == "networkSwitch":
+                self._setup_vlannetwork_link(dev)
             elif type_id == "wanConnection":
                 self._setup_wan_link(dev)
             elif type_id == "threadBorderRouter":
@@ -4600,6 +4659,9 @@ class Plugin(indigo.PluginBase):
             self._apply_device_states(dev, [{"key": "status", "value": "Error: Missing camera ID"}])
             return
         controller["cameras"][camera_id] = dev.id
+        controller["last_camera_link_at"] = time.time()
+        if controller.get("rtsp_synced"):
+            controller["rtsp_resync_needed"] = True        # it linked after the first RTSP check started: see _maybe_resync_rtsp
         # refresh=False: the controller already did a bulk refresh_cache()
         # covering every camera/sensor/light/chime in one shot before this
         # device's communication even started (protect_api is only ever set
@@ -5089,6 +5151,9 @@ class Plugin(indigo.PluginBase):
         if counts is not None:
             states.append({"key": "clientCount",
                            "value": counts["by_id"].get(network_id, 0) + counts["by_name"].get(net.get("name"), 0)})
+        if dev.deviceTypeId == "vpnNetwork" and not v["enabled"]:
+            states += [{"key": "connected", "value": False}, {"key": "connectionStatus", "value": "disabled"},
+                       {"key": "rxKbps", "value": 0.0}, {"key": "txKbps", "value": 0.0}]
         try:
             self._apply_device_states(dev, states)
         except Exception as e:
@@ -5425,7 +5490,22 @@ class Plugin(indigo.PluginBase):
         controller["wlans"][wlan_id] = dev.id
         self._update_wlan_states(cid, wlan_id)
 
-    def _update_wlan_states(self, controller_id, wlan_id):
+    @staticmethod
+    def _wlan_client_counts(api):
+        """Active wireless clients per Wi-Fi name (SSID), or None if the controller can't be asked (then the count is left alone)."""
+        try:
+            clients = api.get_clients()
+        except Exception:
+            return None
+        counts = {}
+        for c in clients if isinstance(clients, list) else []:
+            if isinstance(c, dict) and c.get("essid") and not c.get("is_wired"):
+                counts[c["essid"]] = counts.get(c["essid"], 0) + 1
+        return counts
+
+    def _update_wlan_states(self, controller_id, wlan_id, wlans=None, counts=None):
+        """Refresh one WLAN device. `wlans` and `counts` are what the shared refresh already fetched for every device; called
+        without them (when a device starts, or after it is switched) it fetches the list itself and leaves clientCount alone."""
         controller = self.controllers.get(controller_id)
         if not controller:
             return
@@ -5436,11 +5516,12 @@ class Plugin(indigo.PluginBase):
         api = controller.get("network_api")
         if not api:
             return
-        try:
-            wlans = api.get_wlans()
-        except Exception as e:
-            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
-            return
+        if wlans is None:
+            try:
+                wlans = api.get_wlans()
+            except Exception as e:
+                self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+                return
         wlan = next((w for w in wlans if w.get("_id") == wlan_id), None)
         if not wlan:
             self._apply_device_states(dev, [{"key": "status", "value": "Error: WLAN not found (deleted?)"}])
@@ -5455,6 +5536,8 @@ class Plugin(indigo.PluginBase):
             {"key": "onOffState", "value": is_enabled,
              "uiValue": "Enabled" if is_enabled else "Disabled"},
         ]
+        if counts is not None:
+            states.append({"key": "clientCount", "value": counts.get(wlan.get("name", ""), 0)})
         try:
             self._apply_device_states(dev, states)
         except Exception as e:
@@ -5581,6 +5664,16 @@ class Plugin(indigo.PluginBase):
         except Exception:
             controller["rtsp_sync_running"] = False
             raise
+
+    def _maybe_resync_rtsp(self, controller_id, now):
+        """Run another RTSP check if cameras linked after the first one started, once they have stopped arriving (RTSP_SETTLE_SEC),
+        instead of leaving the late ones until the next 15-minute re-sync. Never while a check is running; one check per burst."""
+        controller = self.controllers.get(controller_id)
+        if (controller and controller.get("rtsp_resync_needed") and controller.get("protect_api") is not None
+                and not controller.get("rtsp_sync_running")
+                and now - controller.get("last_camera_link_at", 0) >= RTSP_SETTLE_SEC):
+            controller["rtsp_resync_needed"] = False
+            self._sync_rtsp_urls(controller_id)
 
     def _rtsp_sync_worker(self, controller_id):
         try:
@@ -5717,11 +5810,12 @@ class Plugin(indigo.PluginBase):
             pending = remaining
         if not total:
             return
-        if not controller.get("rtsp_reported"):
-            # Once per connection, at info level, so it's visible whether the streams
-            # were found - or genuinely aren't enabled in Protect.
+        if not controller.get("rtsp_reported") or total != controller.get("rtsp_reported_total", total):
+            # Once per connection - and again if the number of cameras changes (the first check can run before every camera has
+            # linked) - at info level, so it's visible whether the streams were found, or genuinely aren't enabled in Protect.
             if not unread:
                 controller["rtsp_reported"] = True
+                controller["rtsp_reported_total"] = total
             note = f" ({unread} more could not be read yet and will be retried)" if unread else ""
             if with_streams:
                 self.logger.info(f"RTSP streams found in Protect for {with_streams} of {total} "
@@ -6093,6 +6187,13 @@ class Plugin(indigo.PluginBase):
                 if self._debug:
                     self.logger.debug(f"RTSP URL sync error: {e}")
 
+        try:
+            self._maybe_resync_rtsp(controller_id, now)
+        except Exception as e:
+            if self._debug:
+                self.logger.debug(f"RTSP URL re-sync error: {e}")
+        self._flush_message_capture(controller, now)
+
         # Firewall policy / traffic route / port forward devices (gated by POLICY_REFRESH_SEC inside).
         try:
             self._refresh_policy_devices(controller_id, now)
@@ -6119,8 +6220,8 @@ class Plugin(indigo.PluginBase):
             self._refresh_stats(controller_id)
 
     def _refresh_policy_devices(self, controller_id, now):
-        """Keep firewall policy, traffic route and port forward devices current: hit counts, and
-        enabled/disabled changes made in the UniFi app. Their states used to be written only when
+        """Keep firewall policy, traffic route, port forward, network, WAN and Wi-Fi devices current: hit counts, client
+        counts, and enabled/disabled changes made in the UniFi app. Their states used to be written only when
         the device started or was switched from Indigo, so they went stale. One request per kind,
         shared by every device of that kind, and nothing at all when there are no such devices."""
         controller = self.controllers.get(controller_id)
@@ -6129,13 +6230,26 @@ class Plugin(indigo.PluginBase):
             return
         if now - controller.get("last_policy_refresh_at", 0) < POLICY_REFRESH_SEC:
             return
+        # The active-client list is wanted by both the VLAN and the Wi-Fi devices: ask the controller for it once per refresh.
+        fetched = []
+
+        def clients_once():
+            if not fetched:
+                fetched.append(api.get_clients())
+            return fetched[0]
+
+        class _Clients:
+            get_clients = staticmethod(clients_once)
+
         # (registry key, how to fetch the list, how to update one device from it, optional extra to fetch once)
         kinds = (
             ("firewall_policies", lambda: api.get_firewall_policies(), self._update_firewallpolicy_states, None),
             ("traffic_routes",    lambda: api.get_traffic_routes(),    self._update_trafficroute_states,   None),
             ("port_forwards",     lambda: api.get_port_forwards(),     self._update_portforward_states,    None),
             ("vlan_networks",     lambda: api.get_networks(),          self._update_vlannetwork_states,
-             lambda: self._network_client_counts(api)),
+             lambda: self._network_client_counts(_Clients)),
+            ("wlans",             lambda: api.get_wlans(),             self._update_wlan_states,
+             lambda: self._wlan_client_counts(_Clients)),
             ("wan_devices",       lambda: self._gateway_record(api),   self._update_wan_states,
              lambda: self._wan_friendly_names(controller, api)),
         )
@@ -6386,11 +6500,178 @@ class Plugin(indigo.PluginBase):
     # WebSocket handlers
     # ------------------------------------------------------------------
 
+    def _message_capture_enabled(self, controller):
+        cdev = controller.get("device") if controller else None
+        return cdev is not None and _prop_true(cdev.pluginProps.get("captureControllerMessages", False))
+
+    def _capture_controller_message(self, controller, what, payload):
+        """Opt-in diagnostic ("Capture controller messages" on the controller dialog): log a few redacted samples of each kind of
+        controller message or event the plugin does not act on, and how often it keeps arriving, so a feature can be built on what the
+        controller really sends. After the samples, the latest message of each type is kept and logged once that type goes quiet (see
+        _flush_message_capture), so the end of a burst is seen as well as its start. Never raises."""
+        try:
+            if not self._message_capture_enabled(controller):
+                return
+            seen = controller.setdefault("message_capture_counts", {})
+            seen[what] = n = seen.get(what, 0) + 1
+            if n <= MESSAGE_CAPTURE_SAMPLES:
+                self.logger.info(f"[Message capture] {what or '(no message type)'} (sample {n} of {MESSAGE_CAPTURE_SAMPLES}): {self._capture_text(payload)}")
+            else:
+                rec = controller.setdefault("message_capture_latest", {}).setdefault(what, {"flushes": 0, "pending": 0})
+                rec.update(payload=payload, n=n, at=time.time())
+                rec["pending"] += 1
+                if n in MESSAGE_CAPTURE_COUNTS:
+                    self.logger.info(f"[Message capture] {what or '(no message type)'}: seen {n} times")
+        except Exception as e:
+            self.logger.debug(f"Message capture failed: {e}")
+
+    @staticmethod
+    def _capture_text(payload):
+        text = json.dumps(redact_payload(payload), default=str)
+        if len(text) > MESSAGE_CAPTURE_CHARS:
+            text = f"{text[:MESSAGE_CAPTURE_CHARS]} ... (cut: {len(text)} characters in all)"
+        return text
+
+    def _flush_message_capture(self, controller, now):
+        """Log the latest message of each captured type that has gone quiet (called every polling tick). Never raises."""
+        try:
+            latest = (controller or {}).get("message_capture_latest")
+            if not latest or not self._message_capture_enabled(controller):
+                return
+            for what, rec in list(latest.items()):
+                if (rec["pending"] and now - rec["at"] >= MESSAGE_CAPTURE_QUIET_SEC
+                        and rec["flushes"] < MESSAGE_CAPTURE_MAX_FLUSHES):
+                    self.logger.info(f"[Message capture] {what or '(no message type)'} (latest of {rec['n']} so far): "
+                                     f"{self._capture_text(rec['payload'])}")
+                    rec["pending"] = 0
+                    rec["flushes"] += 1
+        except Exception as e:
+            self.logger.debug(f"Message capture flush failed: {e}")
+
+    def _apply_speedtest_message(self, controller_id, message):
+        """`speed-test:update` is sent while a test runs (status_summary 1) and, every ~30 seconds, as the controller's last result (status_summary
+        2, with rundate, xput_download and xput_upload in Mbps, latency in ms). Updates the gateway's speed-test states, never wiping the last result
+        while a new test runs, and fires "Gateway: Speed Test Completed" when a NEW result (a different rundate) arrives - not for the old
+        result the first time it is seen after a start, nor for each re-send."""
+        controller = self.controllers.get(controller_id) or {}
+        mac = str((message.get("meta") or {}).get("mac", "") or "").lower()
+        dev_id = controller.get("network_devices", {}).get(mac)
+        records = message.get("data")
+        rec = records[0] if isinstance(records, list) and records and isinstance(records[0], dict) else None
+        if not rec or not dev_id or dev_id not in indigo.devices:
+            return
+        dev = indigo.devices[dev_id]
+        summary = rec.get("status_summary")
+        if summary == 1:
+            controller.setdefault("speedtest_running_at", {})[mac] = time.time()
+            self._apply_device_states(dev, [{"key": "speedTestStatus", "value": "Running"}])
+            return
+        rundate = rec.get("rundate") or 0
+        if summary != 2 or not rundate:
+            return
+        self._apply_device_states(dev, self._speedtest_states({"speedtest-status": rec, "uplink": {"speedtest_status": "Idle"}}))
+        seen = controller.setdefault("speedtest_rundate", {})
+        previous, seen[mac] = seen.get(mac), rundate
+        if previous is not None and previous != rundate:
+            self._fire_trigger("gatewaySpeedTestCompleted", dev)
+
+    def actionRunSpeedTest(self, action):
+        """Ask the gateway to run a speed test. The result arrives by itself (about 20-30 seconds later) in the gateway's speed-test states.
+        The request is the one the controller's command interface offers but the app's exact request wasn't seen, so if nothing follows in
+        SPEEDTEST_WATCH_SEC seconds the plugin says so rather than leave you waiting."""
+        name = f"device {getattr(action, 'deviceId', '?')}"
+        try:
+            dev = indigo.devices[action.deviceId]
+            name = dev.name
+            cid, controller = self._get_controller_for_dev(dev)
+            if not controller or "network_api" not in controller:
+                self.logger.error(f"{name}: Network is not connected - no speed test started")
+                return
+            api = controller["network_api"]
+            mac = str(dev.pluginProps.get("deviceMac", "")).lower()
+            record = api.get_device(mac) or {}
+            if str(record.get("type", "")).lower() not in GATEWAY_DEVICE_TYPES:
+                self.logger.error(f"{name}: a speed test runs on the gateway - choose your gateway device")
+                return
+            baseline = (controller.get("speedtest_rundate") or {}).get(mac)
+            started = time.time()
+            uplink = record.get("uplink") if isinstance(record.get("uplink"), dict) else {}
+            try:
+                try:
+                    api.run_speed_test()
+                except UnifiReadOnlyError:
+                    raise
+                except UnifiAPIError as first:
+                    if not uplink.get("name"):
+                        raise
+                    self.logger.debug(f"{name}: speed-test request refused ({first}); trying it for the active connection")
+                    api.run_speed_test(uplink["name"])
+            except UnifiReadOnlyError as e:
+                self.logger.warning(f"{name}: speed test not started - {e}")
+                return
+            self.logger.info(f"{name}: speed test requested - the result (about 20-30 seconds) will appear in its speed-test states")
+            timer = threading.Timer(SPEEDTEST_WATCH_SEC, self._speedtest_watch, args=(cid, mac, name, baseline, started))
+            timer.daemon = True
+            timer.start()
+        except Exception as e:
+            self.logger.error(f"{name}: could not start a speed test: {e}")
+
+    def _speedtest_watch(self, controller_id, mac, name, baseline, started):
+        """After "Run Speed Test": say so if the controller neither reported a test running nor a new result."""
+        controller = self.controllers.get(controller_id) or {}
+        new_result = (controller.get("speedtest_rundate") or {}).get(mac) != baseline
+        ran = (controller.get("speedtest_running_at") or {}).get(mac, 0) >= started
+        if not (new_result or ran):
+            self.logger.warning(f"{name}: no speed test seems to have started - the controller reported neither a running test nor a new "
+                                f"result within {SPEEDTEST_WATCH_SEC} seconds of the request. Try one from the UniFi app, and tell me if it works there.")
+
+    def _apply_wlan_message(self, controller_id, records):
+        """`wlanconf:sync` carries the complete record of a Wi-Fi network the moment it is changed (a Wi-Fi network switched off in the
+        UniFi app, say): update that Wi-Fi device from it at once, without asking the controller again and without touching its client count."""
+        controller = self.controllers.get(controller_id) or {}
+        for rec in records if isinstance(records, list) else []:
+            if isinstance(rec, dict) and rec.get("_id") in controller.get("wlans", {}):
+                self._update_wlan_states(controller_id, rec["_id"], [rec], None)
+
+    def _apply_vpn_connection_message(self, controller_id, records):
+        """`vpn-connection:sync` reports each VPN *connection* (a VPN client such as NordVPN): its status, tunnel address, when it
+        connected and its live rates. Shown on the matching "UniFi VPN Network" device (not on the report-only one, which has no such
+        states). Anything other than CONNECTED reads as not connected, with the controller's own word in connectionStatus."""
+        controller = self.controllers.get(controller_id) or {}
+        for rec in records if isinstance(records, list) else []:
+            if not isinstance(rec, dict):
+                continue
+            dev_id = controller.get("vlan_networks", {}).get(rec.get("network_id"))
+            if not dev_id or dev_id not in indigo.devices:
+                continue
+            dev = indigo.devices[dev_id]
+            if dev.deviceTypeId != "vpnNetwork":
+                continue
+            status = str(rec.get("status") or "")
+            connected = status.upper() == "CONNECTED"
+
+            def kbps(value):
+                try:
+                    return round(float(value or 0) / 1000.0, 1)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            self._apply_device_states(dev, [
+                {"key": "connected",        "value": connected},
+                {"key": "connectionStatus", "value": status.lower()},
+                {"key": "connectedSince",   "value": self._sensor_time(rec.get("assoc_time")) if connected and rec.get("assoc_time") else ""},
+                {"key": "tunnelAddress",    "value": str(rec.get("local_ip") or "")},
+                {"key": "rxKbps",           "value": kbps(rec.get("rx_rate_bps"))},
+                {"key": "txKbps",           "value": kbps(rec.get("tx_rate_bps"))},
+            ])
+
     def _on_network_ws(self, controller_id, message):
         """Handle Network legacy WebSocket message."""
         try:
             meta = message.get("meta", {})
             msg_type = meta.get("message", "")
+            if msg_type not in NETWORK_WS_HANDLED:
+                self._capture_controller_message(self.controllers.get(controller_id), msg_type, message)
 
             if msg_type in ("device:update", "device:sync"):
                 for d in message.get("data", []):
@@ -6428,6 +6709,15 @@ class Plugin(indigo.PluginBase):
                             except Exception:
                                 pass
 
+            elif msg_type in ("wlanconf:sync",):
+                self._apply_wlan_message(controller_id, message.get("data", []))
+
+            elif msg_type in ("speed-test:update",):
+                self._apply_speedtest_message(controller_id, message)
+
+            elif msg_type in ("vpn-connection:sync",):
+                self._apply_vpn_connection_message(controller_id, message.get("data", []))
+
             elif msg_type in ("events", "alert"):
                 for event in message.get("data", []):
                     try:
@@ -6461,8 +6751,10 @@ class Plugin(indigo.PluginBase):
             except Exception:
                 when = ""
 
-        if self._debug and key and key not in _KNOWN_EVENT_KEYS:
-            self.logger.debug(f"Unrecognised UniFi event key: {key} ({msg})")
+        if key and key not in _KNOWN_EVENT_KEYS:
+            self._capture_controller_message(controller, f"event:{key}", event)
+            if self._debug:
+                self.logger.debug(f"Unrecognised UniFi event key: {key} ({msg})")
 
         if key in NEW_CLIENT_CONNECT_KEYS:
             try:
@@ -9153,6 +9445,8 @@ class Plugin(indigo.PluginBase):
         "alarmProfile":         ("armProfileId",   "arm profile"),
         "matterNode":           ("nodeId",         "Matter node"),
         "vlanNetwork":          ("networkId",      "network"),
+        "vpnNetwork":           ("networkId",      "VPN network"),
+        "networkSwitch":        ("networkId",      "network"),
         "wanConnection":        ("wanKey",         "WAN connection"),
         "threadBorderRouter":   ("routerMac",      "Thread border router"),
     }
@@ -9371,6 +9665,39 @@ class Plugin(indigo.PluginBase):
                     out.append((str(n["_id"]), label))
         except Exception as e:
             self.logger.debug(f"getNetworkConfList error: {e}")
+        if not out:
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
+        return out
+
+    def getSwitchableNetworkConfList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Dynamic menu: the ordinary networks (LANs, VLANs, guest networks) a switch may control - leaving out any that
+        Indigo or the controller is reached over, which can never be switched off."""
+        out = []
+        try:
+            controller = self.controllers.get(self._dialog_controller_id(valuesDict))
+            if controller and "network_api" in controller:
+                for n in controller["network_api"].get_networks():
+                    if isinstance(n, dict) and n.get("purpose") in LAN_NETWORK_PURPOSES and n.get("_id") \
+                            and not self._connection_conflict(controller, n):
+                        v = self._vlan_network_values(n)
+                        out.append((str(n["_id"]), f"{v['name']} (VLAN {v['vlan_id']})" if v["vlan_id"] else v["name"]))
+        except Exception as e:
+            self.logger.debug(f"getSwitchableNetworkConfList error: {e}")
+        if not out:
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
+        return out
+
+    def getVpnNetworkConfList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Dynamic menu: the VPN networks (VPN servers and VPN connections) on the selected controller."""
+        out = []
+        try:
+            controller = self.controllers.get(self._dialog_controller_id(valuesDict))
+            if controller and "network_api" in controller:
+                for n in controller["network_api"].get_networks():
+                    if isinstance(n, dict) and n.get("purpose") in VPN_NETWORK_PURPOSES and n.get("_id"):
+                        out.append((str(n["_id"]), self._vlan_network_values(n)["name"]))
+        except Exception as e:
+            self.logger.debug(f"getVpnNetworkConfList error: {e}")
         if not out:
             out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
         return out
@@ -10058,15 +10385,31 @@ class Plugin(indigo.PluginBase):
             networks = [n for n in controller["network_api"].get_networks()
                         if isinstance(n, dict) and n.get("_id") and n.get("purpose") != "wan"]
             created = 0
+            had_read_only = []
             folder_id = self._folder_for(valuesDict, controller_id)
             for n in networks:
                 name = self._vlan_network_values(n)["name"]
                 props = {"controllerId": str(controller_id), "networkId": str(n["_id"])}
-                new_dev = self._create_or_skip(self._affix_name(f"Network: {name}", valuesDict), "vlanNetwork", props, folder=folder_id)
+                if n.get("purpose") in VPN_NETWORK_PURPOSES:
+                    # A VPN network gets a device Indigo can switch on and off (a relay). A read-only one made by an
+                    # earlier version is left alone - and pointed out, since it can't be turned into one.
+                    if any(d.deviceTypeId == "vlanNetwork" and str(d.pluginProps.get("networkId", "")) == props["networkId"]
+                           for d in indigo.devices.iter("self")):
+                        had_read_only.append(name)
+                        continue
+                    type_id, dev_name = "vpnNetwork", f"VPN: {name}"
+                else:
+                    type_id, dev_name = "vlanNetwork", f"Network: {name}"
+                new_dev = self._create_or_skip(self._affix_name(dev_name, valuesDict), type_id, props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created network device: {new_dev.name}")
             self.logger.info(f"Network discovery: {created} new device(s) created, {len(networks)} total")
+            if had_read_only:
+                self.logger.warning(
+                    f"{len(had_read_only)} VPN network(s) already have a read-only 'UniFi Network (VLAN)' device and were not given a "
+                    f"switchable one: {', '.join(had_read_only)}. Indigo can't turn a read-only device into a switch: delete those "
+                    f"devices and run Discover Networks / VLANs again to get 'UniFi VPN Network' devices you can turn on and off.")
         except Exception as e:
             self.logger.error(f"Error discovering networks: {e}")
         return valuesDict
@@ -12115,6 +12458,12 @@ class Plugin(indigo.PluginBase):
                 self.logger.info(f"{dev.name}: {'Enabled' if target else 'Disabled'}")
                 self._update_firewallpolicy_states(cid, policy_id)
 
+            elif type_id == "vpnNetwork":
+                self._switch_network(dev, cid, controller, bool(target), "vpn")
+
+            elif type_id == "networkSwitch":
+                self._switch_network(dev, cid, controller, bool(target), "lan")
+
             elif type_id == "trafficRoute":
                 api = controller.get("network_api")
                 if not api:
@@ -12296,6 +12645,117 @@ class Plugin(indigo.PluginBase):
         elif not is_disabled and dev.id in flagged:
             flagged.discard(dev.id)
             self.logger.info(f"{dev.name}: this gateway is enabled again")
+
+    # --- Switch a network on or off ---------------------------------------------------------------
+
+    def _own_addresses(self, controller):
+        """[(who, address)] for the addresses a switch must never cut off: the UniFi controller, and this Indigo server (the
+        address it uses to reach the controller). Anything it can't work out is simply missing."""
+        found = []
+        host = str(getattr(controller.get("network_api"), "host", "") or "")
+        ctrl_ip = None
+        if host:
+            try:
+                ctrl_ip = ipaddress.ip_address(socket.gethostbyname(host))
+                found.append(("the UniFi controller", ctrl_ip))
+            except (OSError, ValueError):
+                pass
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:       # no packet is sent: it only picks the route
+                probe.connect((str(ctrl_ip or host or "10.255.255.255"), 443))
+                found.append(("this Indigo server", ipaddress.ip_address(probe.getsockname()[0])))
+        except (OSError, ValueError):
+            pass
+        return found
+
+    def _connection_conflict(self, controller, net):
+        """Why this network must NOT be switched off, or "". Switching off the network the controller or this Indigo server is
+        on would cut Indigo off from UniFi - and it could not switch the network back on. If that can't be ruled out (the
+        addresses can't be worked out) the answer is also "no", never a guess."""
+        try:
+            network = ipaddress.ip_interface(str(net.get("ip_subnet", ""))).network
+        except ValueError:
+            return ""                                  # no subnet to compare, so it cannot be the one in use
+        mine = self._own_addresses(controller)
+        if not mine:
+            return "I couldn't work out which network Indigo uses to reach UniFi, so I can't be sure this isn't it"
+        for who, address in mine:
+            if address in network:
+                return f"{who} ({address}) is on this network, so switching it off would cut Indigo off from UniFi, and Indigo could not switch it back on"
+        return ""
+
+    def _switch_network(self, dev, cid, controller, target, kind):
+        """Turn a network on or off for a "UniFi VPN Network" (kind "vpn") or "UniFi Network Switch" (kind "lan") device;
+        Indigo's own On / Off / Toggle controls and actions reach this through actionControlDevice. It changes the router, so:
+        only networks of the right kind (anything else is refused, here and again in the API call); a network Indigo or the
+        controller is reached over is never switched off; read-only mode stops it; and the result is read back from the
+        controller, so it only says "now enabled/disabled" if that is what the controller now shows. Everything that goes wrong
+        is logged here, never raised."""
+        name = dev.name
+        vpn = kind == "vpn"
+        allowed = VPN_NETWORK_PURPOSES if vpn else LAN_NETWORK_PURPOSES
+        try:
+            if "network_api" not in controller:
+                self.logger.error(f"{name}: Network is not connected - nothing changed")
+                return
+            network_id = dev.pluginProps.get("networkId", "")
+            if not network_id:
+                self.logger.error(f"{name}: no network is selected on this device - nothing changed")
+                return
+            api = controller["network_api"]
+            net = next((n for n in api.get_networks() if isinstance(n, dict) and n.get("_id") == network_id), None)
+            if not net:
+                self.logger.error(f"{name}: the network no longer exists on the controller - nothing changed")
+                return
+            purpose, label = net.get("purpose"), net.get("name") or name
+            if purpose not in allowed:
+                if vpn:
+                    self.logger.error(f"{name}: '{label}' is a normal network ({purpose or 'unknown purpose'}), not a VPN - refusing to switch it. "
+                                      f"Only VPN networks can be switched on or off from Indigo.")
+                else:
+                    self.logger.error(f"{name}: '{label}' is a {purpose or 'unrecognised'} network, which this switch won't touch - refusing. "
+                                      f"Only ordinary networks (corporate, guest) can be switched here; a VPN has its own 'UniFi VPN Network' device.")
+                self._update_vlannetwork_states(cid, network_id)
+                return
+            current = bool(net.get("enabled", True))
+            word = "enabled" if target else "disabled"
+            noun = "VPN network" if vpn else "network"
+            if bool(target) == current:
+                self.logger.info(f"{name}: {noun} '{label}' is already {word}")
+                self._update_vlannetwork_states(cid, network_id)
+                return
+            if not target:
+                conflict = self._connection_conflict(controller, net)
+                if conflict:
+                    self.logger.error(f"{name}: not switching off '{label}' - {conflict}.")
+                    self._update_vlannetwork_states(cid, network_id)
+                    return
+                if purpose == "remote-user-vpn":
+                    self.logger.warning(f"{name}: switching off the VPN server '{label}' - anyone connected through it will be disconnected")
+                elif purpose == "vpn-client":
+                    self.logger.warning(f"{name}: switching off the VPN connection '{label}' - anything routed through it is affected (check your traffic routes)")
+                else:
+                    self.logger.warning(f"{name}: switching off the network '{label}' - everything connected to it will lose its connection until it is switched back on")
+            try:
+                api.set_network_enabled(network_id, bool(target), allowed)
+            except UnifiReadOnlyError as e:
+                self.logger.warning(f"{name}: {noun} '{label}' was not changed - {e}")
+                self._update_vlannetwork_states(cid, network_id)       # Indigo's switch is put back to the real state
+                return
+            after = api.get_networks()
+            now = next((n for n in after if isinstance(n, dict) and n.get("_id") == network_id), None)
+            if now is None or bool(now.get("enabled", True)) != bool(target):
+                self.logger.error(f"{name}: asked the controller to switch '{label}' to {word}, but it still shows "
+                                  f"{'enabled' if now is None or now.get('enabled', True) else 'disabled'} - it was NOT changed")
+            else:
+                self.logger.info(f"{name}: {noun} '{label}' is now {word} (the gateway can take up to about 30 seconds to apply it)")
+            self._update_vlannetwork_states(cid, network_id, after)
+        except Exception as e:
+            self.logger.error(f"{name}: could not switch the {'VPN ' if vpn else ''}network: {e}")
+            try:
+                self._update_vlannetwork_states(cid, dev.pluginProps.get("networkId", ""))
+            except Exception:
+                pass
 
     def actionDisableDevice(self, action):
         try:

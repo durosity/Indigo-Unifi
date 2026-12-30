@@ -4,7 +4,7 @@ Thank you for trying a pre-release. This page says what is new, how to check eac
 send back. Not everything applies to every setup: skip anything you don't have (no 5G backup, no Protect sensors ...).
 
 **First:** install the pre-release (download `UniFi.indigoPlugin.zip` from the release page, unzip, double-click), then check
-the Event Log says `Starting UniFi Plugin v3.12.43` (or whichever version you installed).
+the Event Log says `Starting UniFi Plugin v3.12.52` (or whichever version you installed).
 Your devices, triggers and settings are kept. **Every feature below is read-only unless it says otherwise.**
 
 ## Things to try
@@ -18,8 +18,10 @@ Your devices, triggers and settings are kept. **Every feature below is read-only
   should read **active**; a backup that is working reads **standby**; an unplugged port reads **offline**. Compare with
   the UniFi dashboard. *Optional, and it interrupts your internet for a minute:* unplug the main connection and watch the
   backup become **active** (and the *WAN: Became Active (Failover)* trigger fire), then plug it back in.
-- **Gateway speed test** - run a speed test in the UniFi app, wait a minute, then look at your gateway device's
-  `speedTest...` states. **Tell me** the numbers shown in the UniFi app and the numbers in Indigo (this confirms the units).
+- **Gateway speed test** - run a speed test in the UniFi app; the gateway device's `speedTest...` states (download and upload in Mbps, ping in ms,
+  when it ran) update when it finishes, and a trigger *Gateway: Speed Test Completed* fires. **Compare** the numbers in the UniFi app with Indigo's.
+- **Run Speed Test** (works on the author's controller) - the action *Run Speed Test (gateway)* on your gateway device. It should log "speed test
+  requested" and the result should appear 20-30 seconds later. If it doesn't, the Event Log says so after 90 seconds: **tell me** exactly what it said.
 - **New client alert** - make a trigger *Client: New Client Seen*, put a phone you have never used on a guest Wi-Fi, and
   check the controller device's *New Client* states fill in (name, network, whether it is a guest). Optionally set
   *Put auto-created clients in* on the controller to a "Quarantine" folder.
@@ -29,6 +31,27 @@ Your devices, triggers and settings are kept. **Every feature below is read-only
   "timeout waiting for plugin response".
 - **Dump safety** - press *Dump Device Payload to Log* on your **gateway** device and read the output. It must not show
   your public IP address, your city, your latitude/longitude, or any key. **Tell me at once if it does.**
+
+### Help us see what your controller sends (new diagnostic)
+- Tick **Capture controller messages** on the controller dialog. Then, one at a time: **connect a phone to your VPN** (if you have a
+  VPN server), **run a speed test** in the UniFi app, **switch a Wi-Fi network off and on**, and **change a firewall or port-forward
+  setting**. Send me the Event Log lines containing `[Message capture]` (addresses, keys and your location are hidden). Then untick it.
+  This is how new features (who is connected to a VPN, speed-test results, instant updates) get built on what your controller really
+  sends, not on a guess.
+- **Wi-Fi devices** now show how many devices are on that Wi-Fi name (compare one with the UniFi app's client list), and change the moment you switch a Wi-Fi network off or on in the UniFi app.
+- **VPN connections** (a VPN client such as NordVPN): the VPN device shows whether it is connected, since when, its tunnel address and live rates. If you run a VPN *server*, connecting a phone to it while the capture is on tells us what the controller says about who is connected.
+
+### Switching networks on and off (works on the author's controller; the gateway takes up to ~30 seconds to apply a change)
+- **A VPN** - run *Discover Networks / VLANs (wired and VPN)*: each VPN network (a VPN server, or a connection such as NordVPN)
+  becomes a **UniFi VPN Network** device with working On / Off buttons. Press **Off**, read the Event Log (it should say "is now
+  disabled" and the UniFi app should agree), then **On**. **Try a VPN server you aren't using, or a connection you can afford to lose
+  for a minute.** If a VPN network already has an older read-only device from a pre-release, discovery says so: delete it and run Discover again.
+- **An ordinary network (a LAN, VLAN or guest network)** - add a **UniFi Network Switch** (New Device) and
+  switch a network **with nothing on it** off and on. It must refuse the network your controller or Indigo is on (try it: you
+  should see an error naming why, and nothing change), and a WAN.
+- The Event Log's "is now disabled" means the controller has *stored* the change; the network itself goes quiet up to about 30 seconds later (to check: ping
+  the network's gateway address, e.g. `ping 10.0.3.1`, while you switch it).
+- **Tell me** exactly what the Event Log said, especially if it says the controller "still shows" the old state.
 
 ### If you have UniFi Protect
 - **Detections** - the Protect detection logic changed (a detection type named in a later update now registers; two

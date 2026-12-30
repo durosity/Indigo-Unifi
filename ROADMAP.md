@@ -27,12 +27,31 @@ A **Client: New Client Seen** trigger (details in `newClient*` states on the con
 guest, scope and private-MAC filters) and a separate **folder for auto-created clients**. Also from the same
 report: the device-creating dialog buttons now run in the background so Indigo's dialog never times out.
 
+## Done in 3.12.48 to 3.12.50: Wi-Fi counts, capture, instant Wi-Fi updates, VPN connection status
+
+Wi-Fi devices show their client count and update instantly (`wlanconf:sync`); VPN switches show a VPN connection's status and rates
+(`vpn-connection:sync`); **Capture controller messages** logs samples and the end of a burst of messages the plugin doesn't use. Findings:
+a firewall policy change sends no message (stays on the once-a-minute refresh). Done in 3.12.51: speed-test results from the messages (units confirmed: Mbps), a *Speed Test Completed* trigger and a *Run Speed Test*
+action (works on a real controller). Still to do, from the capture: who is connected to a VPN *server* (a phone connecting to
+WireGuard); instant updates for port forwards and networks (the messages for those haven't been seen yet).
+
+## Done in 3.12.45 to 3.12.47: switching a network on or off
+
+A **UniFi VPN Network** relay for a VPN network and a **UniFi Network Switch** relay for an ordinary one (Indigo's own On / Off /
+Toggle), read-only-mode aware and read back from the controller, with a guard that never switches off a network Indigo or the
+controller is reached over. (A first attempt as actions on the sensor device failed because Indigo locks a sensor's controls; a
+one-click action to replace old read-only devices was built, used once and removed, since it only migrated devices from a few
+pre-releases and was the only feature that deleted devices.) Confirmed on a real controller in 3.12.52: the legacy `rest/networkconf` update
+really pauses a network (the gateway stops answering on it within ~30 seconds and resumes the same way; the controller's Audit log records it as
+paused/resumed). Still to do: allow a site-to-site VPN and a "vlan-only" network once one has been seen.
+
 ## Done in 3.12.40: WAN connection devices and the gateway's speed test
 
 Read-only **UniFi WAN Connection** devices (active / standby / offline, latency, availability, uptime, rate), three
-triggers, an immediate refresh on a failover event, and speed-test states on the gateway device. Still to do: confirm the
-speed-test units on a gateway with a finished test (run one, press the gateway's Dump button); a "Run speed test" action
-(the controller's command for it hasn't been verified); and showing each connection's firewall zone name.
+triggers, an immediate refresh on a failover event, and speed-test states on the gateway device. Done since: speed-test units confirmed
+(Mbps) and a "Run speed test" action (3.12.51). Still to do: showing each connection's firewall zone name (a UDM Pro's zones are Internal,
+External, Gateway, VPN, Hotspot and DMZ, and its VPN *connections* sit in External while its VPN *servers* sit in VPN; the address the plugin would
+read them from has not been confirmed, so first a read-only "dump firewall zones" button).
 
 ## Done in 3.12.36 (requested in issue #11): networks and VLANs
 

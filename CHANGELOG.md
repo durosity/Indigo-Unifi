@@ -4,6 +4,149 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.52] - Checked on a real controller; the switch says the gateway needs up to ~30 seconds
+
+*Everything new since 3.12.43 was tried on one real controller (a UDM Pro running Network 11.2.51, Protect and Access) before this release. 3.12.44 to 3.12.51 were never released on their own; a release that includes this one includes them.*
+
+- **Switching a network on or off works, and it takes the gateway up to about 30 seconds.** Measured with a ping to the network's gateway address, while a
+  second network was watched as a control: after **Off** the network went silent 11 to 29 seconds later, after **On** it came back 17 to 19 seconds later (four
+  switches, 75 samples), and the control network never missed a ping. The controller's own Audit log records each one as "paused" / "resumed". The plugin's
+  "is now disabled / enabled" message confirms the *setting* the moment the controller stores it, so it now adds "(the gateway can take up to about 30
+  seconds to apply it)". Switching on and off in quick succession works, but the results arrive in order and a little behind. (The UniFi app itself has no
+  on/off switch for a network, so this is something only the plugin can do.)
+- **Run Speed Test works.** The plain request started a test; the new result (1442 / 1706 Mbps, 13 ms) was in the gateway's states 29 seconds later and the
+  90-second watch stayed silent.
+- **Also confirmed on the same controller:** Wi-Fi client counts (e.g. one Wi-Fi name showing 14 devices, another 7, and the disabled ones reading disabled);
+  instant Wi-Fi updates (the controller's message arrived in the same second as the change in the app); the VPN connection devices (NordVPN and AppBoxes read
+  connected, since the time they were resumed, with their tunnel addresses and live rates; the VPN servers read not connected); and the RTSP check settling on
+  10 of 10 cameras. Not yet seen on a real controller: who is connected to a VPN *server* (nobody has connected a phone yet) and the *Speed Test Completed*
+  trigger (covered by tests, no trigger was set up).
+- Tests: 710 pass.
+
+## [3.12.51] - Speed-test results as they arrive, a "Speed Test Completed" trigger, and "Run Speed Test"
+
+*Built from a speed test a real controller reported while "Capture controller messages" was on. 3.12.44 to 3.12.50 were never released on their own; a release that includes this one includes them.*
+
+- **The gateway's speed-test states update the moment a test finishes.** While a test runs the controller sends `speed-test:update` with
+  status_summary 1 and zero results; when it finishes, status_summary 2 with `rundate` (epoch seconds), `xput_download` and `xput_upload`
+  (**Mbps** - confirmed: a 2 Gbit/s fibre line read 1466 and 2000), `latency` (ms) - and it then re-sends that last result about every 30
+  seconds. The states (`speedTestDownloadMbps`, `speedTestUploadMbps`, `speedTestPingMs`, `speedTestLastRun`, `speedTestStatus`) are set from the
+  finished result, `speedTestStatus` reads Running during a test, and a running test never wipes the last result.
+- **New trigger: Gateway: Speed Test Completed.** Fires when a NEW result (a different `rundate`) arrives, whoever started the test (you, the UniFi
+  app, a schedule). It does not fire for the old result the plugin sees when it starts, nor for the controller's re-sends of it.
+- **New action: Run Speed Test (gateway).** Asks the gateway to run a test through the controller's `cmd/devmgr` interface (the family restart and
+  locate already use); if the plain request is refused it retries for the active connection. Read-only mode blocks it. **Verified on a real
+  controller (see 3.12.52).** It also checks itself: if the controller reports neither a running test nor a new result within 90 seconds, the Event Log
+  says so, plainly, instead of leaving you waiting.
+- Tests: 710 pass (691 from 3.12.50 + 19 new).
+
+## [3.12.50] - Instant Wi-Fi updates, VPN connection status, and the capture records the end of a burst
+
+*Built from messages a real controller sent while "Capture controller messages" was on. 3.12.44 to 3.12.49 were never released on their own; a release that includes this one includes them.*
+
+- **Wi-Fi devices update the moment a Wi-Fi network is switched off or on in the UniFi app.** The controller sends `wlanconf:sync` with the
+  complete Wi-Fi record as it changes; the matching Wi-Fi device is updated from it at once, with no further request, and its client count is
+  left alone. (The once-a-minute refresh stays as the safety net.)
+- **VPN connection status on the "UniFi VPN Network" devices.** The controller sends `vpn-connection:sync` every few seconds for each VPN
+  connection (a VPN *client* such as NordVPN). Each device now shows `connected` (true only for the status CONNECTED), `connectionStatus`
+  (the controller's own word, e.g. "connected"), `connectedSince`, `tunnelAddress`, and live `rxKbps` / `txKbps` (the rates stay out of the
+  SQL Logger by default). A VPN network that is switched off reads not connected ("disabled"). Only devices that can hold the states get them (the
+  switch, not the report-only device). Who is connected to a VPN *server* (a phone connecting to WireGuard) isn't covered yet: it needs a captured
+  message.
+- **The capture now records the end of a burst, not just its start.** It logged only the first three samples of each message type, so a speed
+  test's progress messages (the first three, all zeros) were recorded but its final message, with the result, was not. It now keeps the latest
+  message of each type and logs it once that type has been quiet for 5 seconds ("latest of N so far"), at most 10 times per type per run.
+- **Found while capturing:** changing a firewall policy in the UniFi app sent no message at all, so firewall policy devices stay on the
+  once-a-minute refresh.
+- Tests: 691 pass (671 from 3.12.49 + 20 new).
+
+## [3.12.49] - The RTSP check no longer depends on how far Indigo's startup has got
+
+*3.12.44 to 3.12.48 were never released on their own; a release that includes this one includes them.*
+
+- **The first RTSP check ran as soon as ONE camera was linked, so it saw however many cameras Indigo had started by then** - 9, 10,
+  or on one restart only 5 of 10 - and the rest waited up to 15 minutes for the next re-sync (their RTSP URL states, and the opt-in
+  "Automatically start streams", with them). Nothing was lost, but the cameras that started late were left out. A camera that links
+  after the first check started now asks for another check, which runs once no camera has linked for 20 seconds: one check per
+  burst, never while one is running.
+- **The findings are now reported again when the number of cameras changes.** The log said what it found only once per connection,
+  so after a partial first check ("found for 5 of 5 camera(s)") a later check that found all ten said nothing at normal level and
+  the first line stood uncorrected. It now repeats the line when the camera count differs from the one last reported (still once
+  while it stays the same).
+- Tests: 671 pass (661 from 3.12.48 + 10 new). None of the new tests can run on the 3.12.48 code.
+
+## [3.12.48] - Client counts on Wi-Fi devices, and "Capture controller messages"
+
+*3.12.44 to 3.12.47 were never released on their own; a release that includes this one includes them.*
+
+- **Wi-Fi (WLAN) devices now show how many devices are on them** (`clientCount`, per Wi-Fi name; wired clients and anything not
+  on a Wi-Fi name aren't counted). Two networks that broadcast the same name each show the total for that name. If the controller
+  can't be asked, the last count is left alone rather than reset to zero.
+- **Wi-Fi devices now refresh about once a minute** with the other network devices. They used to be updated only when they
+  started or were switched from Indigo, so a Wi-Fi network switched off (or on) in the UniFi app didn't show until a restart. They
+  join the shared refresh: one request for the Wi-Fi list, and the active-client list is now asked for once per refresh however many
+  Wi-Fi and VLAN devices want it.
+- **New opt-in diagnostic: "Capture controller messages"** (a tick-box on the controller dialog, off by default). Logs, in the Event
+  Log, three redacted samples of each kind of controller message the plugin doesn't act on yet - and of each unrecognised event key
+  - then a line when one has arrived 10, 100, 1,000 and 10,000 times; addresses, keys and your location are hidden as in the dump
+  buttons, and a very long message is cut. It's for building features on what the controller really sends instead of guessing: a VPN
+  connecting (`vpn:connect`), a speed test (`speed-test:update`), a Wi-Fi or DPI change (`wlanconf:`, `dpiapp:`), and the events
+  they raise. Switch it on, do the thing, then send the Event Log lines containing "[Message capture]". It can't affect normal
+  handling: a capture that fails is swallowed, and a test checks the list of handled messages matches what the handler does.
+- Tests: 661 pass (626 from 3.12.47 + 35 new).
+
+## [3.12.47] - Pause an ordinary network from Indigo
+
+*Tried on one real controller (see 3.12.52). 3.12.44 to 3.12.46 were never released on their own; a release that includes this one includes them.*
+
+- **New device type: UniFi Network Switch (a relay) for an ordinary network** - a LAN, a VLAN or a guest network. Indigo's own
+  Turn On / Turn Off / Toggle enable or disable ("pause") it in UniFi, so everything on it loses its connection while it is off
+  (the VLAN you happen to have called "VPN" is a good example). Discover does NOT make these - it still makes report-only devices
+  for ordinary networks - you add one on purpose with New Device.
+- **It can never cut Indigo off from UniFi.** Switching off the network that the UniFi controller or this Indigo server is on
+  would cut Indigo off from UniFi, and Indigo could not switch it back on. So before any network is switched OFF the plugin
+  works out the controller's address and the address this server uses to reach it, and refuses (naming which, and why) if either
+  is on that network - and if it can't work them out it refuses too, never guesses. Switching a network ON is always allowed. The
+  same check now protects the VPN switch (you might reach Indigo over a VPN). Networks of the controller's and Indigo's own subnet
+  are also left out of the menu when you add a switch.
+- **Same safeguards as the VPN switch:** only the right kind of network (ordinary: corporate or guest; a WAN, an unrecognised
+  network or a VPN is refused by this switch, and an ordinary network is refused by the VPN switch), in the control and again in
+  the API call, which now takes the allowed purposes as a parameter whose default is still VPN only; read-only mode stops it; the
+  result is read back from the controller; and switching off logs a warning.
+- **Testing it:** switch a network with nothing on it first - for example your "VPN" VLAN or "Work" VLAN when no one is using it -
+  then watch the Event Log (it should say "is now disabled", and the UniFi app should agree), then switch it back on. Whether the
+  controller applies this change to an ordinary network is exactly what the read-back checks, and what the first real use will show.
+- Tests: 626 pass (598 from 3.12.45 + 28 new).
+
+## [3.12.45] - A VPN network you can switch on and off, as a normal Indigo switch
+
+*Tried on one real controller (see 3.12.52). 3.12.44 was never released.*
+
+- **New device type: UniFi VPN Network (a relay).** A VPN network - a VPN server (WireGuard, OpenVPN, L2TP) or a VPN connection
+  such as NordVPN - as an Indigo switch: Indigo's own **Turn On / Turn Off / Toggle** (the buttons in the device list, actions,
+  schedules, control pages) enable or disable it in UniFi. **On = enabled.** It has the same states as the report-only
+  network device. It uses the same full-record update as the WLAN, port-forward and firewall-policy switches.
+- **Why a new device type.** 3.12.44 first tried to do this with three actions on the existing "UniFi Network (VLAN)" device,
+  but that device is a *sensor*, and Indigo locks a sensor's On/Off controls (they were greyed out). Indigo can't change an
+  existing device from a sensor to a relay, so a VPN network now gets its own relay device type, and the three separate
+  actions were removed (Indigo's own controls do the job). The report-only device is unchanged for ordinary networks.
+- **Discover Networks / VLANs now makes a "VPN: ..." switch for each VPN network** and a "Network: ..." report-only device for
+  everything else. If a VPN network already has a report-only device from an earlier version, discovery leaves it alone and
+  **warns, naming them**: delete those devices, run Discover again, and you get the switchable ones. (Indigo can't convert one.)
+- **Built to be hard to misuse, because it changes the router.** **VPN networks only**: a normal LAN, a guest network, a WAN or
+  anything with no purpose is refused, both in the control and again inside the API call, so no other code can switch one.
+  Only the two kinds actually seen on a controller (a VPN server and a VPN connection) are allowed; a site-to-site VPN is not,
+  until one has been seen. **Read-only mode stops it**, like every write to the Network application, and Indigo's switch is
+  put back to the true state. **The result is read back**: after the change the plugin asks the controller again and only logs
+  "is now enabled/disabled" if that is what it now shows; if the controller accepted the request but did not apply it, that is
+  an error, never a success. Switching a VPN off logs a warning (a server disconnects its users; a connection affects anything
+  routed through it).
+- **Testing it:** try it first on a VPN *server* you are not using right now (it disconnects no one), or a VPN connection you
+  can afford to lose for a minute; watch the Event Log; switch it back on. Whether the controller really applies a change made
+  this way to a VPN network is exactly what the read-back checks, and what the first real use will show.
+- A debug line that shows an unexpected firewall-policy response is now passed through the secret filter first.
+- Tests: 598 pass (562 from 3.12.43 + 36 new). 23 of the VPN tests fail on the 3.12.44 build.
+
 ## [3.12.43] - WAN devices show Active, Standby or Offline in the device list
 
 *3.12.40, 3.12.41 and 3.12.42 were never released on their own; a release that includes this one includes them.*

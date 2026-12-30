@@ -464,6 +464,16 @@
 		<CallbackMethod>actionRestartDevice</CallbackMethod>
 	</Action>
 
+	<Action id="runSpeedTest" deviceFilter="self.networkDevice">
+		<Name>Run Speed Test (gateway)</Name>
+		<CallbackMethod>actionRunSpeedTest</CallbackMethod>
+		<ConfigUI>
+			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Choose your gateway device. Asks the gateway to run a speed test; the result (about 20-30 seconds later) appears in its speed-test states, and the trigger "Gateway: Speed Test Completed" fires. It uses a little bandwidth for about 20 seconds. Read-only mode blocks it. If the controller doesn't start one, the Event Log says so after 90 seconds.</Label>
+			</Field>
+		</ConfigUI>
+	</Action>
+
 	<Action id="disableDevice" deviceFilter="self.networkDevice">
 		<Name>Disable Device</Name>
 		<CallbackMethod>actionDisableDevice</CallbackMethod>

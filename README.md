@@ -271,13 +271,42 @@ for any camera that has an Indigo device but no stream in Protect, once, so its 
 already has any stream is left alone, and a stream you switch off later is never switched back on. It changes the
 camera's settings in Protect, so it is opt-in. It is checked about every 15 minutes.
 
+### Wi-Fi devices
+
+Each Wi-Fi (WLAN) device shows how many devices are connected to that Wi-Fi name, changes the moment the Wi-Fi network is switched off or
+on in the UniFi app, and, like the other network devices, refreshes about once a minute as a safety net.
+
+A **UniFi VPN Network** device for a VPN connection (a VPN client such as NordVPN) also shows whether it is connected, since when, its
+tunnel address and its live rates.
+
+### Capture controller messages (diagnostic)
+
+If you are asked to help check something the plugin doesn't handle yet (a VPN connecting, a speed test, a Wi-Fi change), tick
+**Capture controller messages** on the controller dialog, do the thing, and send the Event Log lines containing
+"[Message capture]". Addresses, keys and your location are hidden. Switch it off afterwards.
+
+### Switching a network on or off
+
+**VPN networks.** **Discover Networks / VLANs** makes a **UniFi VPN Network** device for each VPN network (a VPN server such as
+WireGuard-Server, or a VPN connection such as NordVPN). It is a normal Indigo switch: Turn On / Turn Off / Toggle enable or disable
+the network in UniFi.
+
+**Ordinary networks.** To pause a LAN, VLAN or guest network, add a **UniFi Network Switch** (New Device). Everything on that network loses its connection while it is off. It will never switch off the network the UniFi controller
+or the Indigo server is on (that would cut Indigo off from UniFi, and it could not switch it back on), and it refuses a WAN or
+anything it doesn't recognise.
+
+**Both:** read-only mode blocks switching, and the plugin reads the network back from the controller and only reports a change that
+really happened. If a VPN network already has a read-only "Network: ..." device from an earlier pre-release, discovery names it:
+delete it and run Discover again to get the switch. Tried on one real controller (Network 11.2.51): the gateway takes up to about
+30 seconds to apply a change, and the plugin's message says so. Test it first on a network with nothing on it.
+
 ### WAN connections
 
 **Actions > UniFi > Discover WAN Connections** makes a read-only device for each internet connection your gateway
 reports (a main connection, a second port, a 5G backup ...), named as you named them in UniFi. Each is **active**
 (carrying the traffic), on **standby** (working but not in use) or **offline**, with latency, availability, uptime and
 the current rate (in Indigo's device list the State column reads *Active*, *Standby* or *Offline*). The triggers **WAN: Went Offline**, **WAN: Came Online** and **WAN: Became Active (Failover)** fire when
-that changes. The gateway's own device also shows its last speed test (`speedTest...` states).
+that changes. The gateway's own device also shows its last speed test (`speedTest...` states, updated the moment a test finishes; download and upload are in Mbps). The trigger **Gateway: Speed Test Completed** fires when a new result arrives, and the action **Run Speed Test (gateway)** asks the gateway to run one (the result arrives about 30 seconds later).
 
 ### Networks and VLANs
 

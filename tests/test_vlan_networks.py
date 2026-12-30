@@ -246,8 +246,9 @@ def _discovery(env):
 def test_discovery_creates_a_device_for_every_network_except_the_wan(env):
     p, made = _discovery(env)
     p.createVlanNetworkDevices({"controllerId": "1"}, "unifiController", 1)
-    assert [m[0] for m in made] == ["Network: MooLAN", "Network: Vintage", "Network: IdIOT", "Network: Guests", "Network: WireGuard VPN"]
-    assert all(m[1] == "vlanNetwork" for m in made) and made[0][2] == {"controllerId": "1", "networkId": "net-lan"}
+    assert [m[0] for m in made] == ["Network: MooLAN", "Network: Vintage", "Network: IdIOT", "Network: Guests", "VPN: WireGuard VPN"]
+    assert [m[1] for m in made] == ["vlanNetwork"] * 4 + ["vpnNetwork"]                   # a VPN network is a switch, the rest report only
+    assert made[0][2] == {"controllerId": "1", "networkId": "net-lan"}
     assert any("5 new device(s) created, 5 total" in m for m in p.logger.infos)
 
 
@@ -259,7 +260,7 @@ def test_discovery_does_not_duplicate_devices_that_exist(env):
     existing = fake.devices.add(FakeDevice(80, "Network: MooLAN", {"controllerId": "1", "networkId": "net-lan"}, "vlanNetwork"))
     p.controllers = {1: {"network_api": _Api()}}
     p.createVlanNetworkDevices({"controllerId": "1"}, "unifiController", 1)
-    assert [k["name"] for k in fake.created] == ["Network: Vintage", "Network: IdIOT", "Network: Guests", "Network: WireGuard VPN"]
+    assert [k["name"] for k in fake.created] == ["Network: Vintage", "Network: IdIOT", "Network: Guests", "VPN: WireGuard VPN"]
     assert all(k["props"]["networkId"] in ("net-vintage", "net-idiot", "net-guest", "net-wg") for k in fake.created)
 
 

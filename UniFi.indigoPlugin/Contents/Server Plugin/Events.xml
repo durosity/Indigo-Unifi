@@ -563,6 +563,19 @@
 		</ConfigUI>
 	</Event>
 
+	<Event id="gatewaySpeedTestCompleted">
+		<Name>Gateway: Speed Test Completed</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Gateway:</Label>
+				<List class="self" filter="" method="getNetworkDeviceList"/>
+			</Field>
+			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Fires when the gateway finishes a speed test (one you started, one from the UniFi app, or a scheduled one). The result is in the gateway device's Speed Test states (download and upload in Mbps, ping in ms, when it ran). It does not fire for the previous result the plugin sees when it starts.</Label>
+			</Field>
+		</ConfigUI>
+	</Event>
+
 	<Event id="deviceAdopted">
 		<Name>Network Device: Adopted</Name>
 		<ConfigUI>
