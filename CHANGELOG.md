@@ -4,6 +4,79 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.12.43] - WAN devices show Active, Standby or Offline in the device list
+
+*3.12.40, 3.12.41 and 3.12.42 were never released on their own; a release that includes this one includes them.*
+
+- **A WAN connection's State in Indigo's device list now reads Active, Standby or Offline** (it read Online for both a
+  connection carrying the traffic and a backup waiting in reserve). Only the displayed text changed: the underlying on/off
+  value is still "internet reachable", so a standby backup is still on, and anything built on it is unaffected.
+- Tests: 562 pass (561 from 3.12.42 + 1 new; the WAN device test now checks the three words).
+
+## [3.12.42] - Fix: 3.12.41 could not start under Indigo
+
+*3.12.40 and 3.12.41 were never released on their own; a release that includes this one includes them.*
+
+- **3.12.41 as first built failed to start in Indigo** ("name '__file__' is not defined"). It added `import protect_events`
+  and located the module with `__file__`, but Indigo loads `plugin.py` with `exec()`, which doesn't define `__file__`
+  (the existing fan-control code already says so). It was caught on the first install, before any release. The module is
+  now found the way Indigo requires - its working directory is the plugin's Server Plugin folder - with the folder on the
+  path, then a search of the installed plugins, as fallbacks; and a missing module is a plain ImportError.
+- **Why the tests didn't catch it:** they import `plugin` the ordinary way, where `__file__` exists. New tests load
+  `plugin.py` the way Indigo does (`exec`, no `__file__`, from several working directories), check that no use of `__file__`
+  can raise, and fail on the 3.12.41 code with exactly the error Indigo showed.
+- Tests: 561 pass (555 from 3.12.41 + 6 new).
+
+## [3.12.41] - The Protect event logic moves into its own module (no change in behaviour)
+
+*3.12.40 was never released on its own: a release that includes it also includes this one.*
+
+- **New file `protect_events.py`.** What a Protect event message *means* - which detection types started or ended, whether
+  motion is on, whether a doorbell press is a new ring, the "smart detections count as motion" rules - was part of the
+  1,000-line event handler in `plugin.py`. It is now a separate module with no dependency on Indigo: it takes a message and
+  the current state in plain dictionaries and returns the states to write and the triggers to fire. `plugin.py` keeps the
+  Indigo side (finding the camera, firing triggers, writing states, the doorbell auto-clear timer, the timing diagnostics).
+  This is the separate, tested module a contributor (simons-plugins, issue #2) asked for: the event logic can now be read,
+  changed and tested without Indigo.
+- **No change in behaviour.** Checked three ways: every existing test passes unchanged (they exercise motion, smart and audio
+  detections, rings, overlaps and the smart-as-motion rules through the handler); the module has its own 16 tests, including
+  that it imports with no Indigo present; and a differential test replayed 10,000 random Protect message sequences (every
+  event kind, overlapping ids, late types, the fast path on and off, the opt-in on and off, 85,000 messages) through the
+  plugin from before the move and the plugin after it, and the triggers, state writes and timers were identical every time.
+- One thing noted, deliberately not changed: the handler has always fired a message's triggers *before* writing its states.
+  Indigo runs a trigger's actions at once, so an action that reads a state the same message sets can see the old value. Writing
+  the states first would be safer, but it would change behaviour, so it is left for a release of its own.
+- Tests: 555 pass (539 from 3.12.40 + 16 new).
+
+## [3.12.40] - WAN connection devices, the gateway's speed test, and dumps that no longer reveal your location
+
+- **Dumps no longer reveal where you are.** A real gateway's dump showed two things the filter missed: its internet
+  connections' **public IP addresses** (in `address` fields, plain and as `a.b.c.d/32`, which the filter only hid under
+  IP-named keys), and `geo_info` - the **city, latitude and longitude** the ISP assigns each connection. Public IPv4
+  addresses are now hidden wherever they appear (also inside text), except under version-like keys, because a firmware
+  number such as 3.0.0.1 also parses as an address; and city, latitude, longitude, region, postcode and street are
+  hidden. Private addresses, the carrier-grade-NAT range, ISP name, country and time zone are kept, since diagnosis uses
+  them. This affects the gateway's dump button and the speed-test server's location; if you pasted a gateway dump from
+  3.12.34 to 3.12.39 anywhere public, it may have named your city, and it showed your public address.
+- **New device type: UniFi WAN Connection.** One read-only device per internet connection the gateway reports (your
+  main connection, a second port, a 5G backup ...), named as you named them in UniFi. Each shows whether it is **active**
+  (carrying the traffic), on **standby** (reaching the internet but not in use) or **offline**; link up, internet
+  reachable, latency, availability, uptime, how long it was last down, its current download and upload rate, link speed,
+  interface, type and address; and the sensor reads Online or Offline. Create them with **Actions > UniFi > Discover WAN
+  Connections**. They refresh about once a minute through the shared refresh (one request however many there are) and
+  straight away, three seconds later, when the controller reports a failover. Built from a real gateway record (a fibre
+  connection on PPPoE, an unplugged port and a 5G backup); the failover and recovery cases are simulated.
+- **Three new triggers:** *WAN: Went Offline*, *WAN: Came Online* and *WAN: Became Active (Failover)*, for one connection
+  or any. They fire on a change between two readings, never for the first reading after a start. (The existing *Gateway:
+  WAN Transition* trigger is unchanged.)
+- **The gateway device gains speed-test states:** `speedTestDownloadMbps`, `speedTestUploadMbps`, `speedTestPingMs`,
+  `speedTestLastRun` and `speedTestStatus`, from the controller's last speed test. All 0 or blank until a test has run
+  (a freshly started gateway has none). The units are taken to be Mbps; that has not been confirmed on a gateway with a
+  finished test - run one from the UniFi app, press the gateway device's Dump button, and check.
+- The two rate states, `rxMbps` and `txMbps`, are kept out of the SQL Logger by default.
+- Tests: 539 pass (487 from 3.12.39 + 52 new). On the 3.12.39 code, 39 of the 41 new WAN tests and 6 of the 10 new
+  location tests fail.
+
 ## [3.12.39] - Opt-in: smart detections count as motion
 
 *3.12.36, 3.12.37 and 3.12.38 were built one after another and never released on their own: this release contains

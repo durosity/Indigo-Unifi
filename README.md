@@ -271,6 +271,14 @@ for any camera that has an Indigo device but no stream in Protect, once, so its 
 already has any stream is left alone, and a stream you switch off later is never switched back on. It changes the
 camera's settings in Protect, so it is opt-in. It is checked about every 15 minutes.
 
+### WAN connections
+
+**Actions > UniFi > Discover WAN Connections** makes a read-only device for each internet connection your gateway
+reports (a main connection, a second port, a 5G backup ...), named as you named them in UniFi. Each is **active**
+(carrying the traffic), on **standby** (working but not in use) or **offline**, with latency, availability, uptime and
+the current rate (in Indigo's device list the State column reads *Active*, *Standby* or *Offline*). The triggers **WAN: Went Offline**, **WAN: Came Online** and **WAN: Became Active (Failover)** fire when
+that changes. The gateway's own device also shows its last speed test (`speedTest...` states).
+
 ### Networks and VLANs
 
 **Actions > UniFi > Discover Networks / VLANs (wired and VPN)** makes a read-only device for every network on the controller - the
@@ -295,8 +303,12 @@ The **Dump Device Payload** buttons and the debug log print what the controller 
 secrets in them - device authentication and signing keys, Wi-Fi passphrases, passwords, tokens, pairing
 codes, RTSP stream URLs and public IP addresses - but it is still worth a glance before pasting a log into a
 public issue: MAC addresses, serial numbers, device names and private (LAN) addresses are kept because
-diagnosis needs them. If you have pasted a log or dump from a release before 3.12.34, treat any keys in it
-as exposed.
+diagnosis needs them. A gateway's dump also carries the city, latitude and longitude its ISP assigns each internet
+connection; from 3.12.40 those are hidden too, and public IPv4 addresses wherever they appear. If you have pasted a
+log or dump from a release before 3.12.34, treat any keys in it as exposed; if you pasted a gateway dump from 3.12.34
+to 3.12.39, it may have shown your public address and your city.
+
+Trying a pre-release? [TESTING.md](TESTING.md) says what to check and what to send back.
 
 ## Logging
 

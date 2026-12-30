@@ -48,16 +48,16 @@ def test_diagnostic_values_are_left_alone():
     assert out["port_table"] == RECORD["port_table"] and out["serial"] == "SERIAL0001"
 
 
-def test_public_ip_addresses_are_hidden_but_only_where_the_key_says_ip():
+def test_public_ip_addresses_are_hidden_wherever_they_appear_except_under_version_keys():
     out = plugin.redact_payload(RECORD)
     assert out["ip"] == "(public IP)" and out["last_wan_ip"] == "(public IP)"
-    assert out["wan"]["dns"] == ["1.1.1.1"]                                       # not under an ip key
+    assert out["wan"]["dns"] == ["(public IP)"]                                   # hidden under any key (3.12.40; it was ip keys only)
     odd = plugin.redact_payload({"ip_address": "8.8.8.8", "wan_ip_v4": "8.8.4.4", "uplink_ip": "fe80::1",
                                  "dns_ip": "2606:4700::1111", "firmware": "3.0.0.1", "ip": "not an address", "ip2": "8.8.8.8"})
     assert odd["ip_address"] == "(public IP)" and odd["dns_ip"] == "(public IP)"
     assert odd["uplink_ip"] == "fe80::1" and odd["firmware"] == "3.0.0.1" and odd["ip"] == "not an address"
     assert odd["wan_ip_v4"] == "(public IP)"                                     # "ip" as a word anywhere in the key
-    assert odd["ip2"] == "8.8.8.8"                                               # but "ip2" is not the word "ip"
+    assert odd["ip2"] == "(public IP)"                                           # any key now; only version-like keys are exempt
 
 
 def test_ipv6_addresses_and_their_isp_prefix_are_hidden_wherever_they_appear():

@@ -524,6 +524,45 @@
 		</ConfigUI>
 	</Event>
 
+	<Event id="wanWentOffline">
+		<Name>WAN: Went Offline</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Connection:</Label>
+				<List class="self" filter="" method="getWanDeviceList"/>
+			</Field>
+			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Fires when an internet connection stops reaching the internet (checked about once a minute, and straight away when the gateway reports a failover).</Label>
+			</Field>
+		</ConfigUI>
+	</Event>
+
+	<Event id="wanCameOnline">
+		<Name>WAN: Came Online</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Connection:</Label>
+				<List class="self" filter="" method="getWanDeviceList"/>
+			</Field>
+			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Fires when an internet connection starts reaching the internet again.</Label>
+			</Field>
+		</ConfigUI>
+	</Event>
+
+	<Event id="wanBecameActive">
+		<Name>WAN: Became Active (Failover)</Name>
+		<ConfigUI>
+			<Field id="device" type="menu">
+				<Label>Connection:</Label>
+				<List class="self" filter="" method="getWanDeviceList"/>
+			</Field>
+			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Fires when a connection takes over carrying the traffic - for example the 5G backup when the main connection fails, or the main one when it returns.</Label>
+			</Field>
+		</ConfigUI>
+	</Event>
+
 	<Event id="deviceAdopted">
 		<Name>Network Device: Adopted</Name>
 		<ConfigUI>

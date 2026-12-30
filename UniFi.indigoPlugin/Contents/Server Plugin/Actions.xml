@@ -138,6 +138,20 @@
 		</ConfigUI>
 	</Action>
 
+	<Action id="menuDiscoverWans">
+		<Name>Discover WAN Connections</Name>
+		<CallbackMethod>menuDiscoverWans</CallbackMethod>
+		<ConfigUI>
+			<Field id="controllerId" type="menu">
+				<Label>UniFi Controller:</Label>
+				<List class="self" filter="" method="getControllerList"/>
+			</Field>
+			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
+				<Label>Creates a read-only device for every internet connection the gateway reports (WAN, WAN2, a 5G backup ...), showing whether it is active, on standby or offline, its latency, availability and rate.</Label>
+			</Field>
+		</ConfigUI>
+	</Action>
+
 	<Action id="menuDiscoverThreadBorderRouters">
 		<Name>Discover Thread Border Routers</Name>
 		<CallbackMethod>menuDiscoverThreadBorderRouters</CallbackMethod>

@@ -27,6 +27,13 @@ A **Client: New Client Seen** trigger (details in `newClient*` states on the con
 guest, scope and private-MAC filters) and a separate **folder for auto-created clients**. Also from the same
 report: the device-creating dialog buttons now run in the background so Indigo's dialog never times out.
 
+## Done in 3.12.40: WAN connection devices and the gateway's speed test
+
+Read-only **UniFi WAN Connection** devices (active / standby / offline, latency, availability, uptime, rate), three
+triggers, an immediate refresh on a failover event, and speed-test states on the gateway device. Still to do: confirm the
+speed-test units on a gateway with a finished test (run one, press the gateway's Dump button); a "Run speed test" action
+(the controller's command for it hasn't been verified); and showing each connection's firewall zone name.
+
 ## Done in 3.12.36 (requested in issue #11): networks and VLANs
 
 A read-only **UniFi Network (VLAN)** device, one per network including VPN networks: name, VLAN id, purpose,
@@ -70,7 +77,8 @@ Still open:
 - Alarm profiles always read Disarmed (noted in the code).
 - Make `paramiko` optional (only UNAS fan control needs it) rather than capping `cryptography`: it would break UNAS
   fan control for anyone relying on it, so it needs a migration plan.
-- Take the Protect event handling out into a separate `protect_events.py` module with its own tests.
+- Take the Protect event handling out into a separate `protect_events.py` module with its own tests: done in 3.12.41.
+  Still open from that: write a message's states before firing its triggers (see the 3.12.41 changelog).
 
 ## Protect 8.0: UniFi Access merges into Protect - WAITING (announced, not released)
 

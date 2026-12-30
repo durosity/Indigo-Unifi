@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.39
+# Version: 3.12.43
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -16,6 +16,7 @@ import indigo
 
 import base64
 import functools
+import glob
 import ipaddress
 import json
 import logging
@@ -33,6 +34,38 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
+
+
+def _add_plugin_folder_to_path():
+    """Make plugin.py's own folder importable, so `import protect_events` finds the module next to it.
+
+    Indigo's plugin host loads plugin.py with exec(), so `__file__` is NOT defined (using it here stopped 3.12.41
+    from starting at all). Its working directory is the Server Plugin folder, which is what the fan-control assets
+    already rely on (see Plugin._find_plugin_dir). Tried in order: `__file__` if a future Indigo sets it, the working
+    directory, anything already on the path, then a search of this Indigo's installed plugins."""
+    candidates = []
+    try:
+        candidates.append(os.path.dirname(os.path.abspath(__file__)))  # noqa: F821
+    except NameError:
+        pass
+    candidates.append(os.getcwd())
+    candidates.extend(p for p in sys.path if p)
+    try:
+        candidates.extend(sorted(glob.glob(os.path.join(
+            indigo.server.getInstallFolderPath(), "Plugins", "*.indigoPlugin", "Contents", "Server Plugin"))))
+    except Exception:
+        pass
+    for folder in candidates:
+        if os.path.isfile(os.path.join(folder, "protect_events.py")):
+            if folder not in sys.path:
+                sys.path.insert(0, folder)
+            return folder
+    return None
+
+
+_add_plugin_folder_to_path()
+import protect_events
+from protect_events import AUDIO_DETECT_STATES, SMART_DETECT_STATES  # noqa: F401  (still importable from here)
 import http.client
 from http.cookiejar import CookieJar
 
@@ -41,7 +74,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.39"
+PLUGIN_VERSION       = "3.12.43"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -131,6 +164,24 @@ def _redact_text(text):
     return text
 
 
+# Where the user is. A gateway's record carries geo_info (the ISP-assigned city, latitude and longitude of each
+# internet connection), and a speed test records its server's. Hidden wherever they appear.
+_LOCATION_KEY_RE = re.compile(r"^(latitude|longitude|lat|lon|lng|city|region|postal_?code|postcode|zip(_?code)?|street)$", re.I)
+# A public IPv4 address, with or without a /prefix, anywhere in a string ("82.0.0.1/32", "from 82.0.0.1 via ppp0").
+_IPV4_TOKEN_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?:/\d{1,2})?(?!\.?\d)")
+# A firmware or build number such as 3.0.0.1 also parses as an address, so these keys are never scanned for one.
+_VERSIONISH_KEY_RE = re.compile(r"(version|firmware|build|release|kernel|^fw|_fw|hash|serial|signature)", re.I)
+
+
+def _hide_public_ipv4(text):
+    def repl(match):
+        try:
+            return "(public IP)" if ipaddress.ip_address(match.group(1)).is_global else match.group(0)
+        except ValueError:
+            return match.group(0)
+    return _IPV4_TOKEN_RE.sub(repl, text)
+
+
 def _is_public_ip(value):
     """True for a globally routable IPv4/IPv6 address, with or without a /prefix (an interface address such
     as `2a02:8010:663e::1/64` carries the ISP-assigned prefix, which identifies a home network)."""
@@ -144,7 +195,8 @@ def redact_payload(obj, _key=""):
     """A copy of a controller record that is safe to log or to paste into a bug report: secret values
     (see _SECRET_KEY_RE) become "(redacted)", public IP addresses (under keys such as `ip` or
     `last_wan_ip`) become "(public IP)", and RTSP stream URLs, which work as a password for the stream,
-    are hidden. Booleans and empty values are left alone (so `x_has_ssh_hostkey: false` still reads),
+    are hidden, as are coordinates, city and postcode. Public IPv4 addresses are hidden wherever they appear
+    (also as `a.b.c.d/32` and inside text) except under version-like keys. Booleans and empty values are left alone (so `x_has_ssh_hostkey: false` still reads),
     private addresses and MACs are kept because they are what diagnosis needs, and the original is
     never modified."""
     if isinstance(obj, dict):
@@ -154,6 +206,8 @@ def redact_payload(obj, _key=""):
             if (_SECRET_KEY_RE.search(str(k)) and "public" not in str(k).lower()
                     and not isinstance(v, bool) and v not in (None, "", [], {})):
                 out[k] = "(redacted)"
+            elif _LOCATION_KEY_RE.match(str(k)) and isinstance(v, (int, float, str)) and not isinstance(v, bool) and v != "":
+                out[k] = "(location hidden)"
             else:
                 out[k] = redact_payload(v, str(k))
         return out
@@ -168,7 +222,8 @@ def redact_payload(obj, _key=""):
         # anything with a colon that parses as a global IPv6 address is hidden wherever it is.
         if (ip_key or ":" in obj) and _is_public_ip(obj):
             return "(public IP)"
-        return _redact_text(obj)
+        obj = _redact_text(obj)
+        return obj if _VERSIONISH_KEY_RE.search(_key) else _hide_public_ipv4(obj)
     return obj
 
 
@@ -197,6 +252,7 @@ def background_button(fn):
 # counters that change all day would otherwise add a history row every refresh.
 SQL_IGNORE = {
     "firewallPolicy": "hits,hitsSinceLastCheck,lastHit,lastHitEpoch",
+    "wanConnection": "rxMbps,txMbps",
     "unifiController": "newClientName,newClientMac,newClientIp,newClientNetwork,newClientVendor,"
                        "newClientTime,newClientIsGuest,newClientIsNew",
 }
@@ -204,29 +260,13 @@ SQL_IGNORE = {
 # "Client: New Client Seen". A client with no Indigo device that connects is reported through states on the
 # controller device, and alerts are spaced NEW_CLIENT_SPACING_SEC apart so that a trigger's action reads the
 # states of its own client. A client the controller first saw within NEW_CLIENT_RECENT_SEC is "new to the network".
+WAN_REFRESH_DELAY_SEC   = 3.0     # after a failover event, give the controller a moment to update its record
+WAN_NAMES_TTL_SEC       = 600     # how long the connections' names (from the network list) are kept
 NEW_CLIENT_SPACING_SEC  = 1.5
 NEW_CLIENT_RECENT_SEC   = 900
 NEW_CLIENT_CONNECT_KEYS = frozenset({"EVT_WU_Connected", "EVT_WG_Connected", "EVT_LU_Connected", "EVT_LG_Connected"})
 NEW_CLIENT_GUEST_KEYS   = frozenset({"EVT_WG_Connected", "EVT_LG_Connected"})
 
-# Protect smart-detect and audio types -> (state, "last seen" state or None, trigger id). The types are named in
-# the events' smartDetectTypes; ones not listed here are tracked but do nothing.
-SMART_DETECT_STATES = {
-    "person":  ("personDetected",  "lastPersonDetection", "personDetected"),
-    "vehicle": ("vehicleDetected", None,                  "vehicleDetected"),
-    "package": ("packageDetected", None,                  "packageDetected"),
-}
-AUDIO_DETECT_STATES = {            # confirmed against the official smartDetectTypes enum, not guessed
-    "alrmSmoke":      ("smokeAlarmDetected",   "smokeAlarmDetected"),
-    "alrmCmonx":      ("coAlarmDetected",      "coAlarmDetected"),
-    "alrmSiren":      ("sirenDetected",        "sirenDetected"),
-    "alrmBabyCry":    ("babyCryDetected",      "babyCryDetected"),
-    "alrmSpeak":      ("speechDetected",       "speechDetected"),
-    "alrmBark":       ("barkDetected",         "barkDetected"),
-    "alrmBurglar":    ("burglarAlarmDetected", "burglarAlarmDetected"),
-    "alrmCarHorn":    ("carHornDetected",      "carHornDetected"),
-    "alrmGlassBreak": ("glassBreakDetected",   "glassBreakDetected"),
-}
 # The fields of a Protect sensor record that "Capture Protect sensor data" logs (none identifies anyone).
 SENSOR_CAPTURE_FIELDS = ("state", "mountType", "isOpened", "openStatusChangedAt", "isMotionDetected", "motionDetectedAt",
                          "alarmTriggeredAt", "leakDetectedAt", "externalLeakDetectedAt", "tamperingDetectedAt",
@@ -3658,6 +3698,8 @@ class Plugin(indigo.PluginBase):
             self._setup_matternode_link(dev)
         elif type_id == "vlanNetwork":
             self._setup_vlannetwork_link(dev)
+        elif type_id == "wanConnection":
+            self._setup_wan_link(dev)
         elif type_id == "threadBorderRouter":
             self._setup_threadrouter_link(dev)
         elif type_id == "trafficRoute":
@@ -3755,6 +3797,7 @@ class Plugin(indigo.PluginBase):
                 "matter_nodes":        {},
                 "thread_routers":      {},
                 "vlan_networks":       {},
+                "wan_devices":         {},
                 "fan_device":           None,
                 "stats_interval_sec":   max(60, stats_interval),
                 "sanity_interval_sec":  max(0,  sanity_interval),  # 0 = off
@@ -4384,6 +4427,7 @@ class Plugin(indigo.PluginBase):
                 "matter_nodes":        {},
                 "thread_routers":      {},
                 "vlan_networks":       {},
+                "wan_devices":         {},
                 "is_drive_controller":  True,
             }
 
@@ -4509,6 +4553,8 @@ class Plugin(indigo.PluginBase):
                 self._setup_matternode_link(dev)
             elif type_id == "vlanNetwork":
                 self._setup_vlannetwork_link(dev)
+            elif type_id == "wanConnection":
+                self._setup_wan_link(dev)
             elif type_id == "threadBorderRouter":
                 self._setup_threadrouter_link(dev)
             elif type_id == "trafficRoute":
@@ -4738,6 +4784,200 @@ class Plugin(indigo.PluginBase):
 
         if was_healthy and not is_healthy:
             self._fire_trigger("matterNodeDroppedOffThread", dev)
+
+    # --- UniFi WAN connections (read-only) -----------------------------------------------------
+
+    @staticmethod
+    def _gateway_record(api):
+        """The gateway's own record (it holds every WAN connection's state), or None."""
+        for d in api.get_devices() or []:
+            if isinstance(d, dict) and str(d.get("type", "")).lower() in GATEWAY_DEVICE_TYPES:
+                return d
+        return None
+
+    @staticmethod
+    def _wan_keys(gateway):
+        """wan1, wan2 ... in order, for each connection the gateway reports."""
+        keys = [k for k, v in gateway.items() if re.fullmatch(r"wan\d+", str(k)) and isinstance(v, dict)]
+        return sorted(keys, key=lambda k: int(k[3:]))
+
+    @staticmethod
+    def _wan_group(wan_key):
+        """The controller's own label for a connection in its statistics: wan1 is "WAN", wan2 "WAN2" ..."""
+        return "WAN" if wan_key == "wan1" else wan_key.upper()
+
+    def _wan_friendly_names(self, controller, api):
+        """{"WAN": "Zen", "WAN3": "Sky 5G"}: the names you gave the connections, from the network list (kept for
+        a few minutes). Empty when they can't be read, and then the plain WAN / WAN2 labels are used."""
+        cached = controller.get("wan_names")
+        if cached and time.time() - cached[0] < WAN_NAMES_TTL_SEC:
+            return cached[1]
+        names = dict(cached[1]) if cached else {}
+        try:
+            for net in api.get_networks():
+                if isinstance(net, dict) and net.get("purpose") == "wan" and net.get("name"):
+                    group = net.get("wan_networkgroup") or net.get("networkgroup")
+                    if group:
+                        names[str(group)] = str(net["name"])
+        except Exception as e:
+            self.logger.debug(f"WAN names could not be read: {e}")
+        controller["wan_names"] = (time.time(), names)
+        return names
+
+    @staticmethod
+    def _wan_values(gateway, wan_key, names=None):
+        """What one WAN connection looks like, read from the gateway's record (checked against a real UDM Pro with
+        a fibre connection, an unplugged port and a 5G backup). `online` is the controller's own view of whether
+        the internet is reachable; `active` is whether it is the connection carrying traffic (the gateway's
+        top-level `uplink` is the active one); the rest is "standby" - up, but not in use."""
+        wan = gateway.get(wan_key) if isinstance(gateway.get(wan_key), dict) else {}
+        group = Plugin._wan_group(wan_key)
+        uptime_stats = gateway.get("uptime_stats") if isinstance(gateway.get("uptime_stats"), dict) else {}
+        stats = uptime_stats.get(group) if isinstance(uptime_stats.get(group), dict) else {}
+        status_map = gateway.get("last_wan_status") if isinstance(gateway.get("last_wan_status"), dict) else {}
+        interfaces = gateway.get("last_wan_interfaces") if isinstance(gateway.get("last_wan_interfaces"), dict) else {}
+        downtime = gateway.get("last_downtime_stats") if isinstance(gateway.get("last_downtime_stats"), dict) else {}
+        uplink = gateway.get("uplink") if isinstance(gateway.get("uplink"), dict) else {}
+
+        link_up = bool(wan.get("up"))
+        if group in status_map:
+            online = status_map[group] == "online"
+        elif isinstance(interfaces.get(group), dict):
+            online = bool(interfaces[group].get("alive"))
+        elif status_map or interfaces:
+            online = False                      # the controller lists connections and this one isn't among them
+        else:
+            online = link_up                    # an older controller that doesn't say: the link is the best guide
+        ifname = str(wan.get("uplink_ifname") or wan.get("ifname") or "")
+        active = bool(online and link_up and ifname and ifname == uplink.get("name"))
+
+        def number(value, digits=None):
+            try:
+                value = float(value or 0)
+            except (TypeError, ValueError):
+                value = 0.0
+            return int(round(value)) if digits is None else round(value, digits)
+
+        rx = wan.get("rx_rate")                 # bits per second (checked: rx_bytes-r x 8)
+        tx = wan.get("tx_rate")
+        if rx is None:
+            rx = number(wan.get("rx_bytes-r")) * 8
+        if tx is None:
+            tx = number(wan.get("tx_bytes-r")) * 8
+        return {
+            "name":         (names or {}).get(group) or group,
+            "type":         str(wan.get("type") or ""),
+            "ifname":       ifname,
+            "link_up":      link_up,
+            "online":       online,
+            "active":       active,
+            "status":       "active" if active else ("standby" if online else "offline"),
+            "ip":           str(wan.get("ip") or ""),
+            "latency":      number(wan.get("latency") if wan.get("latency") is not None else stats.get("latency_average")),
+            "availability": number(stats.get("availability") if stats.get("availability") is not None else wan.get("availability"), 1),
+            "uptime":       number(stats.get("uptime")),
+            "downtime":     number(downtime.get(group) if downtime.get(group) is not None else stats.get("downtime")),
+            "rx_mbps":      round(number(rx) / 1_000_000, 2),
+            "tx_mbps":      round(number(tx) / 1_000_000, 2),
+            "speed":        number(wan.get("speed")) if link_up else 0,
+        }
+
+    def _setup_wan_link(self, dev):
+        cid, controller = self._get_controller(dev)
+        wan_key = dev.pluginProps.get("wanKey", "")
+        if not controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
+            return
+        if "network_api" not in controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
+            return
+        if not wan_key:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: No WAN connection selected"}])
+            return
+        controller["wan_devices"][wan_key] = dev.id
+        self._update_wan_states(cid, wan_key)
+
+    def _update_wan_states(self, controller_id, wan_key, gateway=None, names=None):
+        """Refresh one WAN device from the gateway's record (`gateway` and `names` are what the shared refresh
+        already fetched). Read-only. Fires the WAN triggers when its state changes between two refreshes."""
+        controller = self.controllers.get(controller_id)
+        if not controller:
+            return
+        dev_id = controller.get("wan_devices", {}).get(wan_key)
+        if not dev_id or dev_id not in indigo.devices:
+            return
+        dev = indigo.devices[dev_id]
+        api = controller.get("network_api")
+        if not api:
+            return
+        if gateway is None:
+            try:
+                gateway = self._gateway_record(api)
+            except Exception as e:
+                self._apply_device_states(dev, [{"key": "status", "value": f"Error: {e}"}])
+                return
+        if not isinstance(gateway, dict):
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Gateway not found"}])
+            return
+        if not isinstance(gateway.get(wan_key), dict):
+            self._apply_device_states(dev, [{"key": "status", "value": f"Error: {wan_key} is not reported by the gateway"}])
+            return
+        if names is None:
+            names = self._wan_friendly_names(controller, api)
+        v = self._wan_values(gateway, wan_key, names)
+        was = dev.states.get("status", "")
+        was_online = bool(dev.states.get("online", False))
+        was_active = bool(dev.states.get("isActive", False))
+        states = [
+            {"key": "wanName",             "value": v["name"]},
+            {"key": "wanType",             "value": v["type"]},
+            {"key": "interfaceName",       "value": v["ifname"]},
+            {"key": "status",              "value": v["status"]},
+            {"key": "linkUp",              "value": v["link_up"]},
+            {"key": "online",              "value": v["online"]},
+            {"key": "isActive",            "value": v["active"]},
+            {"key": "publicIp",            "value": v["ip"]},
+            {"key": "latencyMs",           "value": v["latency"]},
+            {"key": "availabilityPercent", "value": v["availability"]},
+            {"key": "uptimeSeconds",       "value": v["uptime"]},
+            {"key": "downtimeSeconds",     "value": v["downtime"]},
+            {"key": "rxMbps",              "value": v["rx_mbps"]},
+            {"key": "txMbps",              "value": v["tx_mbps"]},
+            {"key": "linkSpeedMbps",       "value": v["speed"]},
+            # The on/off value is "internet reachable" (a standby backup is on); what the device list SHOWS is the role.
+            {"key": "onOffState",          "value": v["online"], "uiValue": v["status"].capitalize()},
+        ]
+        try:
+            self._apply_device_states(dev, states)
+        except Exception as e:
+            if self._debug:
+                self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
+        if was in ("active", "standby", "offline"):          # not the first reading after a start
+            if was_online and not v["online"]:
+                self._fire_trigger("wanWentOffline", dev)
+            elif v["online"] and not was_online:
+                self._fire_trigger("wanCameOnline", dev)
+            if v["active"] and not was_active:
+                self._fire_trigger("wanBecameActive", dev)
+
+    def _schedule_wan_refresh(self, controller_id):
+        timer = threading.Timer(WAN_REFRESH_DELAY_SEC, self._refresh_wan_now, args=(controller_id,))
+        timer.daemon = True
+        timer.start()
+
+    def _refresh_wan_now(self, controller_id):
+        """Refresh every WAN device at once (after the controller reports a failover)."""
+        try:
+            controller = self.controllers.get(controller_id)
+            api = controller.get("network_api") if controller else None
+            if not api or not controller.get("wan_devices"):
+                return
+            gateway = self._gateway_record(api)
+            names = self._wan_friendly_names(controller, api)
+            for wan_key in list(controller["wan_devices"]):
+                self._update_wan_states(controller_id, wan_key, gateway, names)
+        except Exception as e:
+            self.logger.debug(f"WAN refresh failed: {e}")
 
     # --- UniFi Networks / VLANs (read-only) ----------------------------------------------------
 
@@ -5896,6 +6136,8 @@ class Plugin(indigo.PluginBase):
             ("port_forwards",     lambda: api.get_port_forwards(),     self._update_portforward_states,    None),
             ("vlan_networks",     lambda: api.get_networks(),          self._update_vlannetwork_states,
              lambda: self._network_client_counts(api)),
+            ("wan_devices",       lambda: self._gateway_record(api),   self._update_wan_states,
+             lambda: self._wan_friendly_names(controller, api)),
         )
         registered = [k for k in kinds if controller.get(k[0])]
         if not registered:
@@ -6229,6 +6471,12 @@ class Plugin(indigo.PluginBase):
             except Exception as e:
                 self.logger.debug(f"New-client check failed: {e}")
 
+        if key == "EVT_GW_WANTransition":
+            try:
+                self._schedule_wan_refresh(controller_id)
+            except Exception as e:
+                self.logger.debug(f"WAN refresh could not be scheduled: {e}")
+
         event_states = [
             {"key": "lastEventKey",     "value": key},
             {"key": "lastEventMessage", "value": msg},
@@ -6333,87 +6581,9 @@ class Plugin(indigo.PluginBase):
         cdev = controller.get("device") if controller else None
         return cdev is not None and _prop_true(cdev.pluginProps.get("smartCountsAsMotion", False))
 
-    @staticmethod
-    def _motion_is_on(controller, cam_id, dev):
-        """Motion is already on for this camera: an event we are following is running, or the state is on
-        (the private fast path sets it without being tracked)."""
-        return bool(controller.get("detections_live", {}).get((cam_id, "_motion"))) \
-            or bool(dev.states.get("motionDetected", False))
-
-    def _smart_event_as_motion(self, controller, cam_id, dev, event_id, active, states, now_str):
-        """Opt-in: a smart detection also counts as motion, for a camera that sends a person or vehicle detection
-        without a plain motion event (so motionDetected and the motion trigger never fired). Built so one
-        occurrence is still one trigger:
-          - the trigger fires only when motion turns on from off, not when a motion event or another smart event
-            is already holding it on;
-          - a smart event holds motion on until it, and every other event holding it, has ended;
-          - if motion was already on from the fast path (which isn't tracked), the smart event leaves it alone, and
-            so doesn't switch it off early either."""
-        joined = controller.setdefault("smart_motion_events", set())
-        key = f"smart:{event_id}"
-        if active:
-            if event_id in joined:
-                return
-            was_on = self._motion_is_on(controller, cam_id, dev)
-            tracked = bool(controller.get("detections_live", {}).get((cam_id, "_motion")))
-            if was_on and not tracked:
-                return
-            joined.add(event_id)
-            self._track_detection(controller, cam_id, key, True, [], aggregate="_motion")
-            if not was_on:
-                states.append({"key": "motionDetected", "value": True})
-                states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
-                states.append({"key": "lastMotion", "value": now_str})
-                self._fire_trigger("motionDetected", dev)
-        elif event_id in joined:
-            joined.discard(event_id)
-            _, cleared = self._track_detection(controller, cam_id, key, False, [], aggregate="_motion")
-            if "_motion" in cleared:
-                states.append({"key": "motionDetected", "value": False})
-                states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
-
     def _track_detection(self, controller, cam_id, event_id, active, detect_types, aggregate=None):
-        """What one motion / smart-detect / audio message changes, as (started, cleared) lists of types.
-
-        A type STARTS the first time it is seen in any message of an event (so one named only in a later update
-        still counts, and is reported once). It is CLEARED when the last event carrying it on that camera ends - an
-        event that ends while another of the same type is still running leaves it on. `aggregate` is a pseudo-type
-        ("_motion", "_audio") that starts with an event's first message whatever its types.
-
-        With no event id there is nothing to follow, so an active message does nothing and an end message clears
-        what it names - the behaviour before 3.12.37."""
-        types = [t for t in (detect_types or []) if isinstance(t, str)]
-        if not event_id:
-            return ([], types + ([aggregate] if aggregate else [])) if not active else ([], [])
-        events = controller.setdefault("detection_events", {})     # event id -> {"types": set of types seen so far}
-        live = controller.setdefault("detections_live", {})        # (camera id, type) -> {ids of events carrying it}
-        if len(events) > 500:                                      # an "end" that never arrived: don't grow forever
-            events.clear()
-            live.clear()
-        if active:
-            rec = events.get(event_id)
-            wanted = types
-            if rec is None:
-                rec = events[event_id] = {"types": set()}
-                wanted = ([aggregate] if aggregate else []) + types
-            started = [t for t in dict.fromkeys(wanted) if t not in rec["types"]]
-            for t in started:
-                rec["types"].add(t)
-                live.setdefault((cam_id, t), set()).add(event_id)
-            return started, []
-        rec = events.pop(event_id, None)
-        ended = set(rec["types"]) if rec else set()
-        ended.update(types)
-        if aggregate and rec is None:
-            ended.add(aggregate)
-        cleared = []
-        for t in sorted(ended):
-            ids = live.get((cam_id, t), set())
-            ids.discard(event_id)
-            if not ids:
-                live.pop((cam_id, t), None)
-                cleared.append(t)
-        return [], cleared
+        """See protect_events.track_detection (the event logic moved there in 3.12.41)."""
+        return protect_events.track_detection(controller, cam_id, event_id, active, detect_types, aggregate)
 
     def _on_protect_events_ws(self, controller_id, message):
         """Handle Protect Integration API event stream (motion, smart detect, doorbell).
@@ -6438,6 +6608,9 @@ class Plugin(indigo.PluginBase):
         diagnostic reported event duration as if it were lag). Event ids are
         tracked per controller so triggers fire once at the true start, not
         again on every interim update for a long-running zone.
+
+        3.12.41: what a message MEANS is decided by protect_events.interpret_event(), which has no Indigo in it and is
+        tested on its own; this method finds the camera, asks it, then fires the triggers and writes the states.
         """
         try:
             controller = self.controllers.get(controller_id)
@@ -6455,33 +6628,18 @@ class Plugin(indigo.PluginBase):
             dev = indigo.devices[controller["cameras"][cam_id]]
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            # Protect sends more than one message per physical motion/smart-
-            # detect occurrence: an initial one when it starts (end: null),
-            # zero or more "still active" updates while it continues (also
-            # end: null, SAME event id), and a final one once it ends (end
-            # set). `start` stays fixed at the ORIGINAL start time across
-            # all of them - so comparing `now` against `start` on anything
-            # but the very first message doesn't measure latency at all, it
-            # measures how long the event has been running. That conflation
-            # is exactly what made the 3.8.2 diagnostic report things like
-            # "47s of lag" for what was actually a 47-second-long motion
-            # event correctly noticed in ~3s - not a processing delay.
-            #
-            # Track which event ids we've already fired a "start" trigger
-            # for (per controller) so a long or repeatedly-updated zone
-            # fires motionDetected/personDetected/etc. once at the true
-            # start, not again on every interim "still active" update.
+            # Protect sends more than one message per physical motion/smart-detect occurrence: an initial one when it
+            # starts (end: null), zero or more "still active" updates while it continues (also end: null, SAME event
+            # id), and a final one once it ends (end set). `start` stays fixed at the ORIGINAL start time across all of
+            # them - so comparing `now` against `start` on anything but the very first message doesn't measure latency
+            # at all, it measures how long the event has been running (that conflation made the 3.8.2 diagnostic report
+            # "47s of lag" for a 47-second-long motion event noticed in ~3s).
             event_id      = event.get("id")
             end           = event.get("end")
             start_ms      = event.get("start")
             active_events = controller.setdefault("active_protect_events", set())
             is_new_event  = bool(event_id) and event_id not in active_events
             is_repeat      = bool(event_id) and not is_new_event and end is None
-            # Accumulated across whichever branch below fires (exactly one
-            # does, per evt_type) and written once at the end via
-            # _apply_device_states - was up to 14 separate
-            # updateStateOnServer() calls per message before 3.12.22.
-            states = []
 
             if self._debug and isinstance(start_ms, (int, float)) and start_ms > 0:
                 if end is None and is_new_event:
@@ -6504,139 +6662,33 @@ class Plugin(indigo.PluginBase):
                         f"{dur_str}{react_time:.2f}s to notice it ended"
                     )
 
-            if evt_type == "motion":
-                _private_ws = controller.get("protect_private_ws")
-                if _private_ws is not None and _private_ws.connected:
-                    # The private-WS fast path (see _on_protect_private_ws)
-                    # is live and already handling motionDetected/
-                    # lastMotion/the trigger for this controller, ~3
-                    # seconds faster than this official channel reports
-                    # the same occurrence. Handling it again here would
-                    # fire the trigger twice for one real event - once
-                    # fast, once slow - so this path is skipped entirely
-                    # for motion while the fast path is connected. Checked
-                    # fresh on every message (not a cached flag), so if the
-                    # private connection ever drops, this resumes handling
-                    # motion itself automatically until it's back.
-                    if self._debug:
-                        self.logger.debug(
-                            f"[Protect event timing] motion on {dev.name}: "
-                            f"skipped (fast path active) - not fired again here"
-                        )
-                else:
-                    # The first message for an event starts it; one with an end finishes it. Tracked per camera, so
-                    # that when two motion events overlap the state stays on until the LAST one has ended.
-                    # With "Smart detections count as motion" on, motion that is already on (from a smart detection,
-                    # or the fast path) doesn't fire the trigger a second time for the same occurrence.
-                    motion_was_on = self._smart_counts_as_motion(controller) and self._motion_is_on(controller, cam_id, dev)
-                    started, cleared = self._track_detection(
-                        controller, cam_id, event_id, end is None, [], aggregate="_motion")
-                    if event_id:
-                        if end is None:
-                            active_events.add(event_id)
-                        else:
-                            active_events.discard(event_id)
-                    if "_motion" in started:
-                        states.append({"key": "motionDetected", "value": True})
-                        # uiValue matches the same Detected/Clear convention used for general-purpose Protect
-                        # sensors (3.11.0) - the camera is being used as a motion sensor, same idea.
-                        states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
-                        states.append({"key": "lastMotion", "value": now_str})
-                        if not motion_was_on:
-                            self._fire_trigger("motionDetected", dev)
-                    if "_motion" in cleared:
-                        states.append({"key": "motionDetected", "value": False})
-                        states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
+            private_ws = controller.get("protect_private_ws")
+            result = protect_events.interpret_event(
+                controller, cam_id, event, getattr(dev, "states", {}), now_str,
+                smart_counts_as_motion=self._smart_counts_as_motion(controller),
+                fast_path_active=bool(private_ws is not None and private_ws.connected))
 
-            elif evt_type in ("smartDetectZone", "smartDetectLine", "smartDetectLoiterZone"):
-                # Protect can name a detection type in a LATER update of the same event rather than the first
-                # message, and can have two events overlapping on one camera. _track_detection reports which
-                # types have just started (fire the state and trigger once) and which have truly ended.
-                detect_types = event.get("smartDetectTypes", []) or []
-                started, cleared = self._track_detection(controller, cam_id, event_id, end is None, detect_types)
-                if event_id:
-                    if end is None:
-                        active_events.add(event_id)
-                    else:
-                        active_events.discard(event_id)
-                for t in started:
-                    spec = SMART_DETECT_STATES.get(t)
-                    if spec:
-                        state_key, last_key, trigger_id = spec
-                        states.append({"key": state_key, "value": True})
-                        if last_key:
-                            states.append({"key": last_key, "value": now_str})
-                        self._fire_trigger(trigger_id, dev)
-                for t in cleared:
-                    spec = SMART_DETECT_STATES.get(t)
-                    if spec:
-                        states.append({"key": spec[0], "value": False})
-                if event_id and self._smart_counts_as_motion(controller):
-                    self._smart_event_as_motion(controller, cam_id, dev, event_id, end is None, states, now_str)
+            if self._debug:
+                if result.fast_path_skipped:
+                    self.logger.debug(f"[Protect event timing] motion on {dev.name}: "
+                                      f"skipped (fast path active) - not fired again here")
+                if result.ring_ignored:
+                    self.logger.debug(f"[Protect] ring update for an already-handled ring on {dev.name} - ignored")
+            for trigger_id in result.triggers:
+                self._fire_trigger(trigger_id, dev)
+            if result.doorbell_ring:
+                # Auto-clear after a few seconds. A second press inside the window restarts the timer rather than
+                # letting the first press's timer clear the second one early.
+                timers = controller.setdefault("doorbell_clear_timers", {})
+                old_timer = timers.pop(cam_id, None)
+                if old_timer is not None:
+                    old_timer.cancel()
+                timer = threading.Timer(5.0, self._clear_doorbell, args=(dev.id, controller_id, cam_id))
+                timer.daemon = True
+                timers[cam_id] = timer
+                timer.start()
 
-            elif evt_type == "smartAudioDetect":
-                # Confirmed official event (3.12.8) - same microphone every camera already has, no dedicated
-                # smoke/CO sensor hardware needed. Deliberately NOT folded into onOffState/motion - audio is a
-                # different signal (a camera picking up a sound elsewhere in the room isn't the same claim as
-                # the camera itself seeing motion), so it gets its own aggregate state. As above, a type can
-                # arrive in a later update, and events can overlap.
-                detect_types = event.get("smartDetectTypes", []) or []
-                started, cleared = self._track_detection(
-                    controller, cam_id, event_id, end is None, detect_types, aggregate="_audio")
-                if event_id:
-                    if end is None:
-                        active_events.add(event_id)
-                    else:
-                        active_events.discard(event_id)
-                for t in started:
-                    if t == "_audio":
-                        states.append({"key": "audioDetected", "value": True})
-                        states.append({"key": "lastAudio", "value": now_str})
-                    elif t in AUDIO_DETECT_STATES:
-                        state_key, trigger_id = AUDIO_DETECT_STATES[t]
-                        states.append({"key": state_key, "value": True})
-                        self._fire_trigger(trigger_id, dev)
-                for t in cleared:
-                    if t == "_audio":
-                        states.append({"key": "audioDetected", "value": False})
-                    elif t in AUDIO_DETECT_STATES:
-                        states.append({"key": AUDIO_DETECT_STATES[t][0], "value": False})
-
-            elif evt_type == "ring":
-                # Protect sends more than one message for a single press
-                # (an add, then update(s) with the same event id), and a
-                # ring has no "end" for the active_events bookkeeping above
-                # to key off. Without this, one press could fire the
-                # doorbellRing trigger twice and move lastDoorbellRing
-                # twice - which HomeKit bridges watching that state
-                # announce as two separate rings. Remember the last few
-                # ring ids (bounded, so it can't grow forever) and act
-                # only on the first message for each.
-                seen_rings = controller.setdefault("handled_ring_ids", [])
-                if event_id and event_id in seen_rings:
-                    if self._debug:
-                        self.logger.debug(f"[Protect] ring update for an already-handled ring on {dev.name} - ignored")
-                else:
-                    if event_id:
-                        seen_rings.append(event_id)
-                        del seen_rings[:-50]
-                    states.append({"key": "doorbellRinging", "value": True})
-                    states.append({"key": "lastDoorbellRing", "value": now_str})
-                    self._fire_trigger("doorbellRing", dev)
-                    # Auto-clear after a few seconds. A second press inside
-                    # the window restarts the timer rather than letting the
-                    # first press's timer clear the second one early.
-                    timers = controller.setdefault("doorbell_clear_timers", {})
-                    old_timer = timers.pop(cam_id, None)
-                    if old_timer is not None:
-                        old_timer.cancel()
-                    timer = threading.Timer(
-                        5.0, self._clear_doorbell, args=(dev.id, controller_id, cam_id))
-                    timer.daemon = True
-                    timers[cam_id] = timer
-                    timer.start()
-
-            self._apply_device_states(dev, states)
+            self._apply_device_states(dev, result.states)
             self._mirror_event_states_to_package_camera(controller_id, cam_id, dev)
 
         except Exception as e:
@@ -7366,6 +7418,28 @@ class Plugin(indigo.PluginBase):
         out.append({"key": "portsUp", "value": sum(1 for p in port_table if isinstance(p, dict) and p.get("up"))})
         return out
 
+    def _speedtest_states(self, device):
+        """The gateway's last speed test: download and upload (taken to be Mbps, as the controller reports them),
+        ping, when it ran, and its status. All 0 / blank until a test has run, as on a freshly started gateway."""
+        test = device.get("speedtest-status")
+        test = test if isinstance(test, dict) else {}
+        uplink = device.get("uplink")
+        uplink = uplink if isinstance(uplink, dict) else {}
+
+        def number(value):
+            try:
+                return float(value or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        return [
+            {"key": "speedTestDownloadMbps", "value": round(number(test.get("xput_download")), 1)},
+            {"key": "speedTestUploadMbps",   "value": round(number(test.get("xput_upload")), 1)},
+            {"key": "speedTestPingMs",       "value": int(round(number(test.get("latency"))))},
+            {"key": "speedTestLastRun",      "value": self._sensor_time(test.get("rundate")) if test.get("rundate") else ""},
+            {"key": "speedTestStatus",       "value": str(uplink.get("speedtest_status") or "")},
+        ]
+
     def _uplink_states(self, controller, device):
         """Where a device plugs in: the device and port it connects to, the link speed and type, and
         whether the link is up. Every network device except the gateway reports this."""
@@ -7577,6 +7651,8 @@ class Plugin(indigo.PluginBase):
             states.append({"key": "portCount", "value": len(gateway_ports) if isinstance(gateway_ports, list) else 0})
 
         states.extend(self._uplink_states(controller, device))
+        if str(device_type).lower() in GATEWAY_DEVICE_TYPES:
+            states.extend(self._speedtest_states(device))
         states.append({"key": "serialNumber", "value": str(device.get("serial", "") or "")})
 
         try:
@@ -9077,6 +9153,7 @@ class Plugin(indigo.PluginBase):
         "alarmProfile":         ("armProfileId",   "arm profile"),
         "matterNode":           ("nodeId",         "Matter node"),
         "vlanNetwork":          ("networkId",      "network"),
+        "wanConnection":        ("wanKey",         "WAN connection"),
         "threadBorderRouter":   ("routerMac",      "Thread border router"),
     }
 
@@ -9254,6 +9331,29 @@ class Plugin(indigo.PluginBase):
             self.logger.debug(f"getFirewallPolicyList error: {e}")
         if not out:
             out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
+        return out
+
+    def getWanList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Dynamic menu: the internet connections the gateway reports, named as you named them."""
+        out = []
+        try:
+            controller = self.controllers.get(self._dialog_controller_id(valuesDict))
+            if controller and "network_api" in controller:
+                gateway = self._gateway_record(controller["network_api"])
+                if gateway:
+                    names = self._wan_friendly_names(controller, controller["network_api"])
+                    for key in self._wan_keys(gateway):
+                        out.append((key, f"{self._wan_values(gateway, key, names)['name']} ({key})"))
+        except Exception as e:
+            self.logger.debug(f"getWanList error: {e}")
+        if not out:
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
+        return out
+
+    def getWanDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        out = [(LIST_ID_ANY, "Any WAN Connection")]
+        for d in indigo.devices.iter("self.wanConnection"):
+            out.append((str(d.id), d.name))
         return out
 
     def getNetworkConfList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -9606,6 +9706,8 @@ class Plugin(indigo.PluginBase):
             key_pairs = [("armProfileId", props["armProfileId"])]
         elif "parentCameraId" in props:
             key_pairs = [("parentCameraId", props["parentCameraId"])]
+        elif "wanKey" in props:
+            key_pairs = [("wanKey", props["wanKey"])]
         elif "networkId" in props:
             key_pairs = [("networkId", props["networkId"])]
         elif "nodeId" in props:
@@ -9914,6 +10016,34 @@ class Plugin(indigo.PluginBase):
             self.logger.info(f"Matter node discovery: {created} new device(s) created, {len(nodes)} total")
         except Exception as e:
             self.logger.error(f"Error discovering Matter nodes: {e}")
+        return valuesDict
+
+    def createWanDevices(self, valuesDict, typeId, devId):
+        """Create a read-only device for every internet connection the gateway reports (WAN, WAN2, a 5G backup ...)."""
+        try:
+            controller_id = self._dialog_controller_id(valuesDict, devId)
+            controller    = self.controllers.get(controller_id)
+            if not controller or "network_api" not in controller:
+                self.logger.error("Cannot discover WAN connections: Network not connected")
+                return valuesDict
+            gateway = self._gateway_record(controller["network_api"])
+            if not gateway:
+                self.logger.error("Cannot discover WAN connections: no gateway found on the controller")
+                return valuesDict
+            names = self._wan_friendly_names(controller, controller["network_api"])
+            keys = self._wan_keys(gateway)
+            created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
+            for key in keys:
+                name = self._wan_values(gateway, key, names)["name"]
+                props = {"controllerId": str(controller_id), "wanKey": key}
+                new_dev = self._create_or_skip(self._affix_name(f"WAN: {name}", valuesDict), "wanConnection", props, folder=folder_id)
+                if new_dev:
+                    created += 1
+                    self.logger.info(f"Created WAN device: {new_dev.name}")
+            self.logger.info(f"WAN discovery: {created} new device(s) created, {len(keys)} total")
+        except Exception as e:
+            self.logger.error(f"Error discovering WAN connections: {e}")
         return valuesDict
 
     def createVlanNetworkDevices(self, valuesDict, typeId, devId):
@@ -11179,6 +11309,35 @@ class Plugin(indigo.PluginBase):
             )
         except Exception as e:
             self.logger.error(f"dumpFirewallPolicyPayload error: {e}")
+            if self._debug:
+                self.logger.error(traceback.format_exc())
+        return valuesDict
+
+    def dumpWanPayload(self, valuesDict, typeId, devId):
+        """Diagnostic button: log what the gateway reports about this connection (its own block, its statistics,
+        the controller's status for it and which connection is active), with addresses and location hidden."""
+        try:
+            name = indigo.devices[devId].name if devId in indigo.devices else "this connection"
+            controller = self.controllers.get(self._dialog_controller_id(valuesDict))
+            if not controller or "network_api" not in controller:
+                self.logger.error(f"{name}: Cannot dump payload - Network not connected")
+                return valuesDict
+            wan_key = valuesDict.get("wanKey", "")
+            if str(wan_key or "") in ("", LIST_ID_NONE):
+                self.logger.warning(f"{name}: No WAN connection is selected - pick one first")
+                return valuesDict
+            gateway = self._gateway_record(controller["network_api"])
+            if not gateway or not isinstance(gateway.get(wan_key), dict):
+                self.logger.error(f"{name}: {wan_key} is not reported by the gateway")
+                return valuesDict
+            group = self._wan_group(wan_key)
+            pick = lambda field: (gateway.get(field) or {}).get(group) if isinstance(gateway.get(field), dict) else None
+            piece = {wan_key: gateway[wan_key], "uptime_stats": pick("uptime_stats"), "last_wan_status": pick("last_wan_status"),
+                     "last_wan_interfaces": pick("last_wan_interfaces"), "last_downtime_stats": pick("last_downtime_stats"),
+                     "active_uplink": gateway.get("uplink"), "speedtest-status": gateway.get("speedtest-status")}
+            self.logger.info(f"[{name}] Raw WAN data from the gateway:\n{json.dumps(redact_payload(piece), default=str, indent=2)}")
+        except Exception as e:
+            self.logger.error(f"dumpWanPayload error: {e}")
             if self._debug:
                 self.logger.error(traceback.format_exc())
         return valuesDict
@@ -12567,6 +12726,15 @@ class Plugin(indigo.PluginBase):
             self.createAlarmProfileDevices(action.props, "alarmProfile", cid)
         except Exception as e:
             self.logger.error(f"menuDiscoverAlarmProfiles error: {e}")
+            if self._debug:
+                self.logger.error(traceback.format_exc())
+
+    def menuDiscoverWans(self, action):
+        try:
+            cid = int(action.props.get("controllerId", 0))
+            self.createWanDevices(action.props, "wanConnection", cid)
+        except Exception as e:
+            self.logger.error(f"menuDiscoverWans error: {e}")
             if self._debug:
                 self.logger.error(traceback.format_exc())
 
