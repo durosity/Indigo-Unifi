@@ -147,7 +147,8 @@ def test_the_on_off_buttons_are_real_relay_controls():
     sensor = next(d for d in root.iter("Device") if d.get("id") == "vlanNetwork")
     assert sensor.get("type") == "sensor"                                                      # the report-only one is unchanged
     sensor_states = [s.get("id") for s in sensor.iter("State")]
-    assert [s.get("id") for s in dev.iter("State")] == sensor_states + ["connected", "connectionStatus", "connectedSince", "tunnelAddress", "rxKbps", "txKbps"]
+    assert [s.get("id") for s in dev.iter("State")] == sensor_states + ["connected", "connectionStatus", "connectedSince", "tunnelAddress", "rxKbps", "txKbps",
+                                                           "connectedUsers", "connectedUserNames", "lastUserName", "lastUserEvent", "lastUserEventAt"]
     assert "onOffState" not in [s.get("id") for s in dev.iter("State")]                       # native to a relay: not redeclared
 
 

@@ -1822,6 +1822,16 @@
 			<!-- onOffState is native for type="relay" - do NOT redeclare it
 			     (see the matching note on networkDevice above). Reflects
 			     the policy's `enabled` flag; uiValue shows Enabled/Disabled. -->
+			<State id="sourceZone">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Source Zone</TriggerLabel>
+				<ControlPageLabel>Source Zone</ControlPageLabel>
+			</State>
+			<State id="destinationZone">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Destination Zone</TriggerLabel>
+				<ControlPageLabel>Destination Zone</ControlPageLabel>
+			</State>
 		</States>
 	</Device>
 
@@ -1987,6 +1997,11 @@
 				<ControlPageLabel>Status</ControlPageLabel>
 			</State>
 			<!-- onOffState is native for type="sensor" - do NOT redeclare it. True/"Enabled" when the network is enabled. -->
+			<State id="zoneName">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Firewall Zone</TriggerLabel>
+				<ControlPageLabel>Zone</ControlPageLabel>
+			</State>
 		</States>
 	</Device>
 
@@ -2076,6 +2091,11 @@
 				<ControlPageLabel>Status</ControlPageLabel>
 			</State>
 					<!-- onOffState is native for type="relay" - do NOT redeclare it. On = the VPN network is enabled in UniFi. -->
+			<State id="zoneName">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Firewall Zone</TriggerLabel>
+				<ControlPageLabel>Zone</ControlPageLabel>
+			</State>
 			<State id="connected">
 				<ValueType>Boolean</ValueType>
 				<TriggerLabel>VPN Connected</TriggerLabel>
@@ -2105,6 +2125,31 @@
 				<ValueType>Number</ValueType>
 				<TriggerLabel>Upload Rate (kbit/s)</TriggerLabel>
 				<ControlPageLabel>Up</ControlPageLabel>
+			</State>
+			<State id="connectedUsers">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Connected Users</TriggerLabel>
+				<ControlPageLabel>Users</ControlPageLabel>
+			</State>
+			<State id="connectedUserNames">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Connected User Names</TriggerLabel>
+				<ControlPageLabel>Who</ControlPageLabel>
+			</State>
+			<State id="lastUserName">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Last User To Connect/Disconnect</TriggerLabel>
+				<ControlPageLabel>Last User</ControlPageLabel>
+			</State>
+			<State id="lastUserEvent">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Last User Event</TriggerLabel>
+				<ControlPageLabel>Event</ControlPageLabel>
+			</State>
+			<State id="lastUserEventAt">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Last User Event Time</TriggerLabel>
+				<ControlPageLabel>At</ControlPageLabel>
 			</State>
 		</States>
 	</Device>
@@ -2195,6 +2240,11 @@
 				<ControlPageLabel>Status</ControlPageLabel>
 			</State>
 							<!-- onOffState is native for type="relay" - do NOT redeclare it. On = the network is enabled in UniFi. -->
+			<State id="zoneName">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Firewall Zone</TriggerLabel>
+				<ControlPageLabel>Zone</ControlPageLabel>
+			</State>
 		</States>
 	</Device>
 
@@ -2303,6 +2353,11 @@
 				<ControlPageLabel>Speed</ControlPageLabel>
 			</State>
 			<!-- onOffState is native for type="sensor" - do NOT redeclare it. True while the internet is reachable on this connection; the device list shows "Active", "Standby" or "Offline". -->
+			<State id="zoneName">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Firewall Zone</TriggerLabel>
+				<ControlPageLabel>Zone</ControlPageLabel>
+			</State>
 		</States>
 	</Device>
 

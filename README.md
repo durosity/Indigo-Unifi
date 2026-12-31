@@ -8,11 +8,30 @@ Released under the MIT License by Durosity.
 
 ---
 
-## What's new in 3.2.0
+## What's new in 3.14
 
-This release migrates to Ubiquiti's **official Integration APIs** wherever
-possible, and re-architects the plugin around real-time WebSocket events
-instead of aggressive polling.
+Version 3.14 rolls up the 3.12 pre-releases (3.12.34 to 3.12.55) into one numbered release, because that series grew far beyond a run of fixes.
+(Full details, with the reason for each change, are in [CHANGELOG.md](CHANGELOG.md); what to try and what to send back is in [TESTING.md](TESTING.md).)
+
+- **Your network as devices.** Networks and VLANs, Wi-Fi networks (with how many devices are on each), VPNs, and each internet connection (a main line, a
+  second port, a 5G backup, shown as active, standby or offline) - all with their firewall zone. Discover buttons make them; they update the moment
+  UniFi changes them.
+- **Switch networks and VPNs on and off from Indigo.** A VPN or an ordinary network becomes a normal Indigo switch (the gateway takes up to about 30 seconds
+  to apply a change). It never switches off the network Indigo or the controller is on, only does the right kind of network, is blocked by read-only mode,
+  and reads the result back from the controller.
+- **VPN.** A VPN connection (NordVPN, say) shows whether it is connected, since when, and its rates; a VPN server shows who is connected, with *User
+  Connected* and *User Disconnected* triggers.
+- **Speed tests.** Results from the gateway's own messages (the moment a test finishes), a *Speed Test Completed* trigger and a *Run Speed Test* action.
+- **New-client alerts, firewall policy / route / port-forward devices, port devices on gateways and switches, and a Protect overhaul**: detections tracked per
+  event (audio, overlapping), the right sensor fields, optional smart-detections-as-motion and automatic RTSP streams, a steadier stream check.
+- **Secrets are hidden** in every diagnostic dump and log (keys, passwords, public addresses, your location), and a **Capture controller messages**
+  diagnostic shows what a controller really sends, so features are built on facts.
+- **Triggers fire after the states they relate to are written**, so an action always reads the new values.
+
+### Background: how it is built (from 3.2.0)
+
+The plugin migrated to Ubiquiti's **official Integration APIs** wherever possible, and is built around real-time WebSocket events instead of
+aggressive polling.
 
 ### Highlights
 
@@ -42,11 +61,9 @@ instead of aggressive polling.
 
 ### Future roadmap
 
-- As Ubiquiti exposes more endpoints in the Network Integration API, those
-  methods will be promoted from `[LEGACY]` to `[INTEGRATION]`.
-- v3.3.0 will add: Protect Lights, Chimes, WLAN device types.
-- When Ubiquiti publishes an official Drive API, that integration will be
-  rebuilt around it.
+See [ROADMAP.md](ROADMAP.md): what is built, what is waiting on data or hardware, and the ideas not yet started. In short: as Ubiquiti exposes more of the
+Network Integration API, more methods will move from `[LEGACY]` to `[INTEGRATION]`, and an official Drive API, when one is published, will replace the
+current UNAS access.
 
 ---
 
@@ -192,6 +209,9 @@ directly to that port with Bearer auth.
   disconnect, became dark, became light
 - **Sensor**: motion, contact opened, contact closed, alarm triggered
 - **Network device**: came online, went offline, configuration error
+- **Gateway**: WAN transition (failover); **speed test completed**
+- **WAN connection**: went offline, came online, became active (failover)
+- **VPN**: user connected, user disconnected (for a VPN server)
 - **Port**: link up, link down, PoE enabled, PoE disabled
 - **Client**: connected, disconnected, blocked, unblocked; **New Client Seen** (a client with no Indigo device
   connects; see below)
@@ -212,8 +232,11 @@ directly to that port with Bearer auth.
 - **Port**: enable, disable, power-cycle, set PoE mode
 - **Client**: block, unblock, reconnect
 - **Access**: unlock door
+- **Gateway**: run a speed test
 
 Discovery actions:
+
+- Discover networks / VLANs (wired and VPN), Wi-Fi networks (SSIDs), and WAN connections
 
 - Discover all clients (with last-seen filter: 24h, 7d, 30d, 90d, any)
 - Create unknown clients (guests etc.)
@@ -277,13 +300,21 @@ Each Wi-Fi (WLAN) device shows how many devices are connected to that Wi-Fi name
 on in the UniFi app, and, like the other network devices, refreshes about once a minute as a safety net.
 
 A **UniFi VPN Network** device for a VPN connection (a VPN client such as NordVPN) also shows whether it is connected, since when, its
-tunnel address and its live rates.
+tunnel address and its live rates. For a VPN *server* (WireGuard, L2TP, OpenVPN) it shows who is connected (`connectedUsers`, `connectedUserNames`, the last
+user to connect or leave) and the triggers **VPN: User Connected** and **VPN: User Disconnected** fire. UniFi announces a user leaving within about half a minute (and,
+if it ever doesn't, a user it stops reporting for about 80 seconds is treated as gone).
 
 ### Capture controller messages (diagnostic)
 
 If you are asked to help check something the plugin doesn't handle yet (a VPN connecting, a speed test, a Wi-Fi change), tick
 **Capture controller messages** on the controller dialog, do the thing, and send the Event Log lines containing
 "[Message capture]". Addresses, keys and your location are hidden. Switch it off afterwards.
+
+### Firewall zones
+
+If your gateway uses zone-based firewall (a UDM Pro, UCG and similar), the network, VPN, network-switch and WAN devices show their **zone** (`zoneName`: Internal,
+External, VPN ...), and a firewall policy device shows its **source** and **destination zone**. The Event Log lists the zones the first time it reads them; if it
+says they are not available the zone states stay blank and nothing else changes.
 
 ### Switching a network on or off
 

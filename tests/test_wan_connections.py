@@ -516,7 +516,7 @@ def test_the_device_the_action_and_the_triggers_are_declared():
     dev = next(d for d in root.iter("Device") if d.get("id") == "wanConnection")
     assert dev.get("type") == "sensor" and dev.find("Name").text == "UniFi WAN Connection"
     assert set(STATE_TYPES) == {"wanName", "wanType", "interfaceName", "status", "linkUp", "online", "isActive", "publicIp", "latencyMs",
-                                "availabilityPercent", "uptimeSeconds", "downtimeSeconds", "rxMbps", "txMbps", "linkSpeedMbps"}
+                                "availabilityPercent", "uptimeSeconds", "downtimeSeconds", "rxMbps", "txMbps", "linkSpeedMbps", "zoneName"}
     fields = {f.get("id"): f for f in dev.iter("Field")}
     assert fields["wanKey"].find("List").get("method") == "getWanList"
     assert fields["dumpPayloadButton"].find("CallbackMethod").text == "dumpWanPayload"

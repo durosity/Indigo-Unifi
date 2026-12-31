@@ -315,7 +315,7 @@ def test_the_device_and_action_are_declared():
     assert dev.get("type") == "sensor" and dev.find("Name").text == "UniFi Network (VLAN)"
     states = {s.get("id"): s.find("ValueType").text for s in dev.iter("State")}
     assert states == {"networkName": "String", "purpose": "String", "vlanId": "Number", "subnet": "String", "gatewayAddress": "String",
-                      "dhcpEnabled": "Boolean", "dhcpRange": "String", "isGuest": "Boolean", "vpnType": "String", "clientCount": "Number", "status": "String"}
+                      "dhcpEnabled": "Boolean", "dhcpRange": "String", "isGuest": "Boolean", "vpnType": "String", "clientCount": "Number", "status": "String", "zoneName": "String"}
     fields = {f.get("id"): f for f in dev.iter("Field")}
     assert fields["networkId"].find("List").get("method") == "getNetworkConfList"
     assert fields["dumpPayloadButton"].find("CallbackMethod").text == "dumpVlanNetworkPayload"

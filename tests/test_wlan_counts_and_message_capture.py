@@ -255,7 +255,7 @@ def test_the_handled_list_is_exactly_what_the_handler_acts_on():
         if (isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "msg_type"
                 and len(node.ops) == 1 and isinstance(node.ops[0], ast.In) and isinstance(node.comparators[0], ast.Tuple)):
             handled |= {e.value for e in node.comparators[0].elts if isinstance(e, ast.Constant)}
-    assert handled == set(plugin.NETWORK_WS_HANDLED) and len(handled) == 12
+    assert handled == set(plugin.NETWORK_WS_HANDLED) and len(handled) == 14
 
 
 def test_what_is_logged_has_addresses_keys_and_places_hidden(env):

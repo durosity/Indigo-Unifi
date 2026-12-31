@@ -31,9 +31,9 @@ class Camera:
         self.controller, self.states, self.fired = {}, {}, []
         self.smart_as_motion = smart_as_motion
 
-    def send(self, event, fast_path=False):
+    def send(self, event, fast_path=False, at=0.0):
         r = pe.interpret_event(self.controller, CAM, event, self.states, NOW,
-                               smart_counts_as_motion=self.smart_as_motion, fast_path_active=fast_path)
+                               smart_counts_as_motion=self.smart_as_motion, fast_path_active=fast_path, now_ts=at)
         self.fired += r.triggers
         for s in r.states:
             self.states[s["key"]] = s["value"]
@@ -104,14 +104,14 @@ def test_a_ring_is_one_ring_however_many_messages_and_asks_the_caller_for_the_ti
     assert r.doorbell_ring and r.triggers == ["doorbellRing"] and c.states["doorbellRinging"] is True and c.states["lastDoorbellRing"] == NOW
     again = c.send(ev("ring", "r1"))
     assert again.ring_ignored and not again.doorbell_ring and again.triggers == [] and again.states == []
-    assert c.send(ev("ring", "r2")).doorbell_ring
+    assert c.send(ev("ring", "r2"), at=10.0).doorbell_ring                                  # a second press, ten seconds later
 
 
 def test_only_the_last_fifty_ring_ids_are_remembered():
     c = Camera()
     for i in range(60):
-        c.send(ev("ring", f"r{i}"))
-    assert len(c.controller["handled_ring_ids"]) == 50 and c.send(ev("ring", "r0")).doorbell_ring   # r0 was forgotten
+        c.send(ev("ring", f"r{i}"), at=i * 10.0)                                            # sixty presses, ten seconds apart
+    assert len(c.controller["handled_ring_ids"]) == 50 and c.send(ev("ring", "r0"), at=1000.0).doorbell_ring   # r0 was forgotten
 
 
 def test_other_event_types_decide_nothing():
@@ -157,7 +157,7 @@ def test_the_setting_off_means_smart_never_touches_motion():
 
 
 # ------------------------------------------------------------------ the adapter in plugin.py
-def test_the_plugin_fires_triggers_before_writing_states_as_it_always_has(env):
+def test_the_plugin_writes_states_then_mirrors_then_fires_triggers(env):
     p, fake = env
     p._debug = False
     from conftest import FakeDevice
@@ -169,7 +169,7 @@ def test_the_plugin_fires_triggers_before_writing_states_as_it_always_has(env):
     p._apply_device_states = lambda d, states: order.append(("states", [s["key"] for s in states]))
     p._mirror_event_states_to_package_camera = lambda *a, **k: order.append(("mirror",))
     p._on_protect_events_ws(1, {"type": "add", "item": ev("smartDetectZone", "z1", types=["person"]) | {"device": CAM}})
-    assert [o[0] for o in order] == ["trigger", "states", "mirror"] and order[0] == ("trigger", "personDetected")
+    assert [o[0] for o in order] == ["states", "mirror", "trigger"] and order[-1] == ("trigger", "personDetected")
 
 
 def test_a_ring_sets_one_timer_and_a_second_press_replaces_it(env, monkeypatch):
@@ -194,6 +194,8 @@ def test_a_ring_sets_one_timer_and_a_second_press_replaces_it(env, monkeypatch):
             self.cancelled = True
 
     monkeypatch.setattr(plugin.threading, "Timer", _Timer)
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
     p._fire_trigger = lambda *a, **k: None
     p._apply_device_states = lambda *a, **k: None
     p._mirror_event_states_to_package_camera = lambda *a, **k: None
@@ -201,5 +203,6 @@ def test_a_ring_sets_one_timer_and_a_second_press_replaces_it(env, monkeypatch):
     p._on_protect_events_ws(1, msg("r1"))
     p._on_protect_events_ws(1, msg("r1"))                                               # an update of the same press
     assert len(made) == 1 and made[0].delay == 5.0 and made[0].fn.__name__ == "_clear_doorbell"
+    clock[0] += 10.0                                                                    # the visitor presses again
     p._on_protect_events_ws(1, msg("r2"))
     assert len(made) == 2 and made[0].cancelled is True and made[1].cancelled is False

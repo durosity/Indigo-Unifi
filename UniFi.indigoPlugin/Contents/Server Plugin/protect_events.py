@@ -15,9 +15,16 @@ State kept in the controller dictionary:
     detections_live        (camera id, type) -> ids of the events currently carrying that type
     smart_motion_events    ids of smart events that are holding motion on ("Smart detections count as motion")
     handled_ring_ids       the last 50 doorbell ring ids, so one press is one ring
+    last_ring_at           camera id -> when a ring was last acted on, so two ring events for one press are one ring
 """
 
+import time
 from collections import namedtuple
+
+# One press of a doorbell can be reported as TWO ring events with different ids, started a fraction of a second apart (seen on a real doorbell: two events
+# 0.3 s apart, reported about a second apart). Remembering ids (handled_ring_ids) cannot catch that, so a second ring on the same camera within this many
+# seconds of the last one that was acted on is treated as the same press. A genuine second press seconds later still counts.
+RING_DEBOUNCE_SEC = 3.0
 
 # Protect smart-detect and audio types -> (state, "last seen" state or None, trigger id). The types are named in the
 # events' smartDetectTypes; ones not listed here are tracked but do nothing.
@@ -42,7 +49,7 @@ SMART_EVENT_TYPES = ("smartDetectZone", "smartDetectLine", "smartDetectLoiterZon
 # What interpret_event() decided. `states` are {"key", "value"[, "uiValue"]} dicts to write; `triggers` are trigger ids,
 # in the order to fire them; `doorbell_ring` means a ring just started (the caller sets the auto-clear timer);
 # `fast_path_skipped` means a motion message was left to the private fast path; `ring_ignored` means it was an update of a
-# ring already handled.
+# ring already handled, or a second ring event moments after the first (the same press).
 Interpretation = namedtuple("Interpretation", ["states", "triggers", "doorbell_ring", "fast_path_skipped", "ring_ignored"])
 
 
@@ -131,12 +138,13 @@ def _smart_event_as_motion(controller, cam_id, camera_states, event_id, active, 
 
 
 def interpret_event(controller, cam_id, event, camera_states, now_str, smart_counts_as_motion=False,
-                    fast_path_active=False):
+                    fast_path_active=False, now_ts=None):
     """Decide what one Protect event message does to camera `cam_id`.
 
     `event` is the event object (the envelope's "item"); `camera_states` is the camera device's current states (read
-    only, to tell whether motion is already on); `now_str` is the time to record for "last" states. Returns an
-    Interpretation; the caller fires the triggers and writes the states."""
+    only, to tell whether motion is already on); `now_str` is the time to record for "last" states; `now_ts` is the
+    same moment in seconds (the clock, unless a test supplies one). Returns an Interpretation; the caller fires the
+    triggers and writes the states."""
     evt_type = event.get("type", "")
     event_id = event.get("id")
     end = event.get("end")
@@ -236,9 +244,15 @@ def interpret_event(controller, cam_id, event, camera_states, now_str, smart_cou
             if event_id:
                 seen_rings.append(event_id)
                 del seen_rings[:-50]
-            states.append({"key": "doorbellRinging", "value": True})
-            states.append({"key": "lastDoorbellRing", "value": now_str})
-            triggers.append("doorbellRing")
-            doorbell_ring = True
+            last_ring = controller.setdefault("last_ring_at", {})
+            stamp = time.time() if now_ts is None else now_ts
+            if stamp - last_ring.get(cam_id, -1e12) < RING_DEBOUNCE_SEC:
+                ring_ignored = True            # a second event for the same press (measured from the last ring acted on, not from this one)
+            else:
+                last_ring[cam_id] = stamp
+                states.append({"key": "doorbellRinging", "value": True})
+                states.append({"key": "lastDoorbellRing", "value": now_str})
+                triggers.append("doorbellRing")
+                doorbell_ring = True
 
     return Interpretation(states, triggers, doorbell_ring, fast_path_skipped, ring_ignored)

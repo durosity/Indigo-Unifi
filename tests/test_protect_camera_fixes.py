@@ -63,7 +63,10 @@ def test_one_press_rings_once(env, monkeypatch):
 
 def test_second_press_restarts_clear_timer(env, monkeypatch):
     p, cam, pkg, rings = _setup(env, monkeypatch)
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(plugin.time, "time", lambda: clock[0])
     _ring(p, "E1")
+    clock[0] += 10.0                                                                     # a genuine second press, some seconds later
     _ring(p, "E2")
     assert rings == ["doorbellRing", "doorbellRing"]
     first, second = Timer.made

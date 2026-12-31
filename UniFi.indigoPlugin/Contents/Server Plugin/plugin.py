@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.52
+# Version: 3.14.02
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -74,7 +74,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.52"
+PLUGIN_VERSION       = "3.14.02"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -276,7 +276,18 @@ SQL_IGNORE = {
 # can be seen before anything is built on it.
 NETWORK_WS_HANDLED      = frozenset({"device:update", "device:sync", "sta:connect", "sta:disconnect", "sta:sync",
                                      "device-port:update", "device-port:sync", "events", "alert",
-                                     "wlanconf:sync", "vpn-connection:sync", "speed-test:update"})
+                                     "wlanconf:sync", "vpn-connection:sync", "speed-test:update", "networkconf:sync",
+                                     "vpn-users:sync"})
+# A VPN server's users: the controller reports each online user about every 30 seconds (`vpn-users:sync`) and announces a user leaving with a record whose status is
+# "offline". As a safety net, a user not reported for VPN_USER_STALE_SEC (about two missed reports) is treated as gone too. `uptime` is NOT the length of a session (for
+# WireGuard it is the time since the last key exchange and resets every couple of minutes); `assoc_time` is when the session began. A session that began more than
+# VPN_USER_NEW_MAX_AGE_SEC before it was first seen was already connected (e.g. when the plugin restarted) and does not fire "User Connected".
+# Firewall zone names (Internal, External, VPN ...): the zone list changes rarely, so it is read once and kept; if it can't be read it is retried
+# less often, and any older good list is kept.
+ZONES_TTL_SEC               = 600
+ZONES_RETRY_SEC             = 300
+VPN_USER_STALE_SEC          = 80
+VPN_USER_NEW_MAX_AGE_SEC    = 90
 SPEEDTEST_WATCH_SEC     = 90      # how long after "Run Speed Test" a missing result is reported as "probably didn't start"
 # After the first MESSAGE_CAPTURE_SAMPLES of a type, the latest one is kept and logged once messages of that type stop for
 # MESSAGE_CAPTURE_QUIET_SEC (at most MESSAGE_CAPTURE_MAX_FLUSHES times per type per run) - so the END of a burst, such as a speed
@@ -1232,6 +1243,48 @@ class UnifiNetworkAPI:
         if not isinstance(result, list) and self.logger:
             self.logger.debug(f"Firewall policies: expected a list, got {type(result).__name__}: {str(redact_payload(result))[:300]}")
         return result if isinstance(result, list) else []
+
+    @staticmethod
+    def _normalise_zone(z):
+        """One firewall zone as {"id", "name", "network_ids"}, from either API's shape (`_id`/`id`, `network_ids`/`networkIds`); None if unusable."""
+        if not isinstance(z, dict):
+            return None
+        zone_id, name = z.get("_id") or z.get("id"), z.get("name")
+        if not zone_id or not name:
+            return None
+        ids = z.get("network_ids") if z.get("network_ids") is not None else z.get("networkIds")
+        return {"id": str(zone_id), "name": str(name), "network_ids": [str(i) for i in (ids if isinstance(ids, list) else []) if i]}
+
+    @classmethod
+    def _zone_list(cls, result):
+        items = result.get("data") if isinstance(result, dict) else result
+        return [z for z in (cls._normalise_zone(i) for i in (items if isinstance(items, list) else [])) if z]
+
+    def get_firewall_zones(self):
+        """[V2, then Integration] The firewall zones as [{"id", "name", "network_ids"}]. Tried the way the UniFi app does it (v2 `firewall/zone`) and then
+        through the official Integration API (`/v1/sites/{siteId}/firewall/zones`). Both are documented by other projects but neither had been seen on a
+        controller when this was written, so every field is read defensively and [] simply means "could not be read" (zone names then stay blank)."""
+        for attempt in (self._zones_from_v2, self._zones_from_integration):
+            try:
+                zones = attempt()
+            except Exception as e:
+                if self.logger:
+                    self.logger.debug(f"Firewall zones: {attempt.__name__} failed: {e}")
+                continue
+            if zones:
+                return zones
+        return []
+
+    def _zones_from_v2(self):
+        return self._zone_list(self._legacy_request("GET", f"/proxy/network/v2/api/site/{self.site}/firewall/zone"))
+
+    def _zones_from_integration(self):
+        sites = self._integration_request("GET", "/proxy/network/integration/v1/sites")
+        items = [x for x in (sites.get("data") if isinstance(sites, dict) else sites) or [] if isinstance(x, dict) and x.get("id")]
+        site = next((x for x in items if x.get("internalReference") == self.site), None) or (items[0] if items else None)
+        if not site:
+            return []
+        return self._zone_list(self._integration_request("GET", f"/proxy/network/integration/v1/sites/{site['id']}/firewall/zones?limit=200"))
 
     def set_firewall_policy_enabled(self, policy_id, enabled):
         """[V2] Enable/disable a firewall policy.
@@ -4875,12 +4928,15 @@ class Plugin(indigo.PluginBase):
         if cached and time.time() - cached[0] < WAN_NAMES_TTL_SEC:
             return cached[1]
         names = dict(cached[1]) if cached else {}
+        zone_ids = controller.setdefault("wan_zone_ids", {})
         try:
             for net in api.get_networks():
                 if isinstance(net, dict) and net.get("purpose") == "wan" and net.get("name"):
                     group = net.get("wan_networkgroup") or net.get("networkgroup")
                     if group:
                         names[str(group)] = str(net["name"])
+                        if net.get("firewall_zone_id"):
+                            zone_ids[str(group)] = str(net["firewall_zone_id"])
         except Exception as e:
             self.logger.debug(f"WAN names could not be read: {e}")
         controller["wan_names"] = (time.time(), names)
@@ -5006,6 +5062,7 @@ class Plugin(indigo.PluginBase):
             {"key": "rxMbps",              "value": v["rx_mbps"]},
             {"key": "txMbps",              "value": v["tx_mbps"]},
             {"key": "linkSpeedMbps",       "value": v["speed"]},
+            {"key": "zoneName",            "value": self._zone_name(controller, controller.get("wan_zone_ids", {}).get(Plugin._wan_group(wan_key)))},
             # The on/off value is "internet reachable" (a standby backup is on); what the device list SHOWS is the role.
             {"key": "onOffState",          "value": v["online"], "uiValue": v["status"].capitalize()},
         ]
@@ -5148,12 +5205,17 @@ class Plugin(indigo.PluginBase):
             {"key": "status",         "value": "enabled" if v["enabled"] else "disabled"},
             {"key": "onOffState",     "value": v["enabled"], "uiValue": "Enabled" if v["enabled"] else "Disabled"},
         ]
-        if counts is not None:
+        if dev.deviceTypeId == "vpnNetwork" and net.get("purpose") == "remote-user-vpn":
+            # A VPN server has no ordinary clients: its count is the VPN users connected to it (kept by _apply_vpn_users_message).
+            states.append({"key": "clientCount", "value": len(controller.get("vpn_users", {}).get(network_id, {})) if v["enabled"] else 0})
+        elif counts is not None:
             states.append({"key": "clientCount",
                            "value": counts["by_id"].get(network_id, 0) + counts["by_name"].get(net.get("name"), 0)})
+        states.append({"key": "zoneName", "value": self._zone_name(controller, net.get("firewall_zone_id"), network_id)})
         if dev.deviceTypeId == "vpnNetwork" and not v["enabled"]:
             states += [{"key": "connected", "value": False}, {"key": "connectionStatus", "value": "disabled"},
-                       {"key": "rxKbps", "value": 0.0}, {"key": "txKbps", "value": 0.0}]
+                       {"key": "rxKbps", "value": 0.0}, {"key": "txKbps", "value": 0.0},
+                       {"key": "connectedUsers", "value": 0}, {"key": "connectedUserNames", "value": ""}]
         try:
             self._apply_device_states(dev, states)
         except Exception as e:
@@ -5307,9 +5369,13 @@ class Plugin(indigo.PluginBase):
         else:
             source_count = 0
         destination_type = str((policy.get("destination") or {}).get("matching_target", "") or "")
+        source_zone = self._zone_name(controller, source.get("zone_id"))
+        destination_zone = self._zone_name(controller, (policy.get("destination") or {}).get("zone_id"))
 
         states = [
             {"key": "policyName", "value": policy.get("name", "Unknown")},
+            {"key": "sourceZone",      "value": source_zone},
+            {"key": "destinationZone", "value": destination_zone},
             {"key": "action",     "value": policy.get("action", "")},
             {"key": "hits",       "value": hits},
             {"key": "hitsSinceLastCheck", "value": new_hits},
@@ -6193,6 +6259,11 @@ class Plugin(indigo.PluginBase):
             if self._debug:
                 self.logger.debug(f"RTSP URL re-sync error: {e}")
         self._flush_message_capture(controller, now)
+        try:
+            self._expire_vpn_users(controller, now)
+        except Exception as e:
+            if self._debug:
+                self.logger.debug(f"VPN user expiry error: {e}")
 
         # Firewall policy / traffic route / port forward devices (gated by POLICY_REFRESH_SEC inside).
         try:
@@ -6564,6 +6635,9 @@ class Plugin(indigo.PluginBase):
         summary = rec.get("status_summary")
         if summary == 1:
             controller.setdefault("speedtest_running_at", {})[mac] = time.time()
+            # We watched a test run, so the result that follows is new even if no earlier result was ever seen (a gateway that had never run a test has nothing
+            # to re-send, hence no baseline): without this its first test after a start would not fire the trigger.
+            controller.setdefault("speedtest_rundate", {}).setdefault(mac, 0)
             self._apply_device_states(dev, [{"key": "speedTestStatus", "value": "Running"}])
             return
         rundate = rec.get("rundate") or 0
@@ -6624,6 +6698,150 @@ class Plugin(indigo.PluginBase):
         if not (new_result or ran):
             self.logger.warning(f"{name}: no speed test seems to have started - the controller reported neither a running test nor a new "
                                 f"result within {SPEEDTEST_WATCH_SEC} seconds of the request. Try one from the UniFi app, and tell me if it works there.")
+
+    @staticmethod
+    def _vpn_user_label(rec):
+        """What to call a VPN user: the label set in UniFi, else the tunnel address (never the long key the controller may use as its name)."""
+        label = str(rec.get("display_name") or "").strip()
+        if label:
+            return label[:60]
+        return f"user at {rec.get('ip')}" if rec.get("ip") else "unnamed user"
+
+    def _zones(self, controller):
+        """{"by_id": {zone id: name}, "by_network": {network id: name}, ...}: the firewall zones, read once and kept (ZONES_TTL_SEC), retried less often
+        if they can't be read (ZONES_RETRY_SEC), and an older good list is kept through a failure. Says what it found once, and once if it found nothing."""
+        api = (controller or {}).get("network_api")
+        if not api:
+            return {"ok": False, "by_id": {}, "by_network": {}}
+        now = time.time()
+        cached = controller.get("zones")
+        if cached and now - cached["at"] < (ZONES_TTL_SEC if cached["ok"] else ZONES_RETRY_SEC):
+            return cached
+        try:
+            zones = api.get_firewall_zones()
+        except Exception as e:
+            zones = []
+            self.logger.debug(f"Firewall zones could not be read: {e}")
+        if zones:
+            names = ", ".join(z["name"] for z in zones)
+            fresh = {"at": now, "ok": True, "warned": False, "names": names, "by_id": {z["id"]: z["name"] for z in zones},
+                     "by_network": {n: z["name"] for z in zones for n in z["network_ids"]}}
+            if not cached or not cached.get("ok") or cached.get("names") != names:
+                self.logger.info(f"Firewall zones: {names}")
+        elif cached and cached.get("ok"):
+            fresh = dict(cached, at=now)                                   # keep the last good list through a failed read
+        else:
+            fresh = {"at": now, "ok": False, "warned": True, "names": "", "by_id": {}, "by_network": {}}
+            if not (cached or {}).get("warned"):
+                self.logger.info("Firewall zone names are not available from this controller (it did not return a zone list), so the zone states stay blank")
+        controller["zones"] = fresh
+        return fresh
+
+    def _zone_name(self, controller, zone_id=None, network_id=None):
+        """A zone's name from its id, or (failing that) from a network it contains; "" if unknown."""
+        z = self._zones(controller)
+        name = z["by_id"].get(str(zone_id), "") if zone_id else ""
+        if not name and network_id:
+            name = z["by_network"].get(str(network_id), "")
+        return name
+
+    def _vpn_server_device(self, controller, network_id):
+        dev_id = controller.get("vlan_networks", {}).get(network_id)
+        if dev_id and dev_id in indigo.devices and indigo.devices[dev_id].deviceTypeId == "vpnNetwork":
+            return indigo.devices[dev_id]
+        return None
+
+    def _write_vpn_user_states(self, controller, network_id):
+        """The VPN server's device from the users currently tracked for it (connected = at least one user online; rates summed, seen from the gateway)."""
+        dev = self._vpn_server_device(controller, network_id)
+        if dev is None:
+            return
+        users = controller.get("vpn_users", {}).get(network_id, {})
+        last = controller.get("vpn_last_event", {}).get(network_id)
+        names = ", ".join(sorted(u["name"] for u in users.values()))
+        states = [
+            {"key": "connected",          "value": bool(users)},
+            {"key": "connectionStatus",   "value": "connected" if users else "no users"},
+            {"key": "connectedUsers",     "value": len(users)},
+            {"key": "clientCount",        "value": len(users)},
+            {"key": "connectedUserNames", "value": names},
+            {"key": "connectedSince",     "value": self._sensor_time(min(u["assoc"] for u in users.values() if u["assoc"])) if any(u["assoc"] for u in users.values()) else ""},
+            {"key": "rxKbps",             "value": round(sum(u["rx"] for u in users.values()) * 8 / 1000.0, 1)},
+            {"key": "txKbps",             "value": round(sum(u["tx"] for u in users.values()) * 8 / 1000.0, 1)},
+        ]
+        if last:
+            states += [{"key": "lastUserName", "value": last[0]}, {"key": "lastUserEvent", "value": last[1]}, {"key": "lastUserEventAt", "value": last[2]}]
+        self._apply_device_states(dev, states)
+
+    def _vpn_user_event(self, controller, network_id, kind, user):
+        """A user connected or disconnected: record it, write the device's states, and only THEN fire the trigger (its action reads them)."""
+        dev = self._vpn_server_device(controller, network_id)
+        if dev is None:
+            return
+        controller.setdefault("vpn_last_event", {})[network_id] = (user["name"], kind, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        try:
+            self._write_vpn_user_states(controller, network_id)
+        except Exception as e:
+            if self._debug:
+                self.logger.debug(f"VPN user state write failed for {dev.name}: {e}")
+        self.logger.info(f"{dev.name}: {user['name']} {kind}")
+        self._fire_trigger("vpnUserConnected" if kind == "connected" else "vpnUserDisconnected", dev)
+
+    def _apply_vpn_users_message(self, controller_id, records):
+        """`vpn-users:sync`: one record per online user of a VPN server (WireGuard, L2TP, OpenVPN), about every 30 seconds. Tracks who is online per
+        network, updates the server's device, and fires "VPN: User Connected" / "User Disconnected". The controller announces a disconnect with a record
+        whose status is "offline" (no start time, uptime or rates); a user who simply stops being reported is caught by _expire_vpn_users."""
+        controller = self.controllers.get(controller_id) or {}
+        now = time.time()
+        users = controller.setdefault("vpn_users", {})
+        for rec in records if isinstance(records, list) else []:
+            if not isinstance(rec, dict) or not rec.get("id") or self._vpn_server_device(controller, rec.get("network_id")) is None:
+                continue
+            nid, uid = rec["network_id"], rec["id"]
+            net_users = users.setdefault(nid, {})
+            old = net_users.get(uid)
+            if str(rec.get("status", "")).lower() != "online":
+                if old is not None:
+                    del net_users[uid]
+                    self._vpn_user_event(controller, nid, "disconnected", old)
+                continue
+
+            def number(key):
+                try:
+                    return float(rec.get(key) or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            new = {"name": self._vpn_user_label(rec), "assoc": rec.get("assoc_time"), "seen": now, "rx": number("rx_bytes-r"), "tx": number("tx_bytes-r")}
+            if old is not None and old["assoc"] == new["assoc"]:
+                net_users[uid] = new                                    # the same session carrying on
+                self._write_vpn_user_states(controller, nid)
+                continue
+            if old is not None:                                          # a new session for the same user: they dropped and came back
+                del net_users[uid]
+                self._vpn_user_event(controller, nid, "disconnected", old)
+            net_users[uid] = new
+            assoc = new["assoc"]
+            if isinstance(assoc, (int, float)) and assoc > 0 and now - assoc <= VPN_USER_NEW_MAX_AGE_SEC:
+                self._vpn_user_event(controller, nid, "connected", new)  # the session began moments ago
+            else:
+                self._write_vpn_user_states(controller, nid)             # already connected before we started listening (or no start time): shown, not announced
+
+    def _expire_vpn_users(self, controller, now):
+        """A safety net: a VPN user who has not been reported for VPN_USER_STALE_SEC has gone, even if no "offline" record arrived."""
+        for nid, net_users in list((controller.get("vpn_users") or {}).items()):
+            for uid, user in list(net_users.items()):
+                if now - user["seen"] >= VPN_USER_STALE_SEC:
+                    del net_users[uid]
+                    self._vpn_user_event(controller, nid, "disconnected", user)
+
+    def _apply_network_message(self, controller_id, records):
+        """`networkconf:sync` carries the complete record of a network the moment it changes (the plugin's own on/off switch, or an edit in the UniFi
+        app): update the matching network, VPN and network-switch devices from it at once (the network itself comes from the message; the client counts are asked for once)."""
+        controller = self.controllers.get(controller_id) or {}
+        for rec in records if isinstance(records, list) else []:
+            if isinstance(rec, dict) and rec.get("_id") in controller.get("vlan_networks", {}):
+                self._update_vlannetwork_states(controller_id, rec["_id"], [rec], None)
 
     def _apply_wlan_message(self, controller_id, records):
         """`wlanconf:sync` carries the complete record of a Wi-Fi network the moment it is changed (a Wi-Fi network switched off in the
@@ -6711,6 +6929,12 @@ class Plugin(indigo.PluginBase):
 
             elif msg_type in ("wlanconf:sync",):
                 self._apply_wlan_message(controller_id, message.get("data", []))
+
+            elif msg_type in ("vpn-users:sync",):
+                self._apply_vpn_users_message(controller_id, message.get("data", []))
+
+            elif msg_type in ("networkconf:sync",):
+                self._apply_network_message(controller_id, message.get("data", []))
 
             elif msg_type in ("speed-test:update",):
                 self._apply_speedtest_message(controller_id, message)
@@ -6965,7 +7189,15 @@ class Plugin(indigo.PluginBase):
                     self.logger.debug(f"[Protect event timing] motion on {dev.name}: "
                                       f"skipped (fast path active) - not fired again here")
                 if result.ring_ignored:
-                    self.logger.debug(f"[Protect] ring update for an already-handled ring on {dev.name} - ignored")
+                    self.logger.debug(f"[Protect] ring on {dev.name} ignored: an update of a ring already handled, or a second ring event for the same press")
+            # States first, then triggers (3.12.53): a trigger's action can read this camera's states, so they must already say what the
+            # trigger is for. A state write that fails must never stop a trigger from firing, so it is caught here.
+            try:
+                self._apply_device_states(dev, result.states)
+                self._mirror_event_states_to_package_camera(controller_id, cam_id, dev)
+            except Exception as e:
+                if self._debug:
+                    self.logger.debug(f"Protect event state write failed for {dev.name}: {e}")
             for trigger_id in result.triggers:
                 self._fire_trigger(trigger_id, dev)
             if result.doorbell_ring:
@@ -6979,9 +7211,6 @@ class Plugin(indigo.PluginBase):
                 timer.daemon = True
                 timers[cam_id] = timer
                 timer.start()
-
-            self._apply_device_states(dev, result.states)
-            self._mirror_event_states_to_package_camera(controller_id, cam_id, dev)
 
         except Exception as e:
             if self._debug:
@@ -7093,6 +7322,7 @@ class Plugin(indigo.PluginBase):
                 )
 
             states = []
+            fire_motion = False
             if end is None:
                 if is_new_event:
                     if event_id:
@@ -7104,7 +7334,7 @@ class Plugin(indigo.PluginBase):
                     # currently driving this camera's motion state.
                     states.append({"key": "onOffState", "value": True, "uiValue": "Detected"})
                     states.append({"key": "lastMotion", "value": now_str})
-                    self._fire_trigger("motionDetected", dev)
+                    fire_motion = True     # fired below, once the states are written (3.12.53)
                 # else: interim "still active" update - nothing to do
             else:
                 if event_id:
@@ -7112,20 +7342,26 @@ class Plugin(indigo.PluginBase):
                 states.append({"key": "motionDetected", "value": False})
                 states.append({"key": "onOffState", "value": False, "uiValue": "Clear"})
 
-            # Written before the mirror call below, which reads
-            # dev.states afterward and needs it already up to date.
-            self._apply_device_states(dev, states)
+            # States first, then the trigger (3.12.53): its action can read this camera's states. Written before the mirror call below,
+            # which reads dev.states afterward and needs it already up to date. A failed write must never stop the trigger firing.
+            try:
+                self._apply_device_states(dev, states)
 
-            # This fast path replaces the official handler's motion
-            # handling entirely while connected (see the official
-            # handler's own comment on this), so its own mirror call
-            # never runs for motion in that case - mirrored here instead.
-            self._mirror_to_package_camera(controller_id, cam_id, [
-                {"key": "motionDetected", "value": dev.states.get("motionDetected", False)},
-                {"key": "onOffState", "value": dev.states.get("motionDetected", False),
-                 "uiValue": "Detected" if dev.states.get("motionDetected", False) else "Clear"},
-                {"key": "lastMotion", "value": dev.states.get("lastMotion", "")},
-            ])
+                # This fast path replaces the official handler's motion
+                # handling entirely while connected (see the official
+                # handler's own comment on this), so its own mirror call
+                # never runs for motion in that case - mirrored here instead.
+                self._mirror_to_package_camera(controller_id, cam_id, [
+                    {"key": "motionDetected", "value": dev.states.get("motionDetected", False)},
+                    {"key": "onOffState", "value": dev.states.get("motionDetected", False),
+                     "uiValue": "Detected" if dev.states.get("motionDetected", False) else "Clear"},
+                    {"key": "lastMotion", "value": dev.states.get("lastMotion", "")},
+                ])
+            except Exception as e:
+                if self._debug:
+                    self.logger.debug(f"Protect motion state write failed for {dev.name}: {e}")
+            if fire_motion:
+                self._fire_trigger("motionDetected", dev)
 
         except Exception as e:
             if self._debug:
@@ -9647,6 +9883,12 @@ class Plugin(indigo.PluginBase):
     def getWanDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
         out = [(LIST_ID_ANY, "Any WAN Connection")]
         for d in indigo.devices.iter("self.wanConnection"):
+            out.append((str(d.id), d.name))
+        return out
+
+    def getVpnDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        out = [(LIST_ID_ANY, "Any VPN")]
+        for d in indigo.devices.iter("self.vpnNetwork"):
             out.append((str(d.id), d.name))
         return out
 

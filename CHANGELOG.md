@@ -4,6 +4,105 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## Versioning
+
+Versions are **X.YY.ZZ** (from 3.14.01 onward): **X** goes up for a feature change (and resets the rest: 4.00.01), **YY** for a bug-fix release (and resets ZZ: 3.15.01), and
+**ZZ** counts the builds of that release (a respin while it is being tested: 3.14.02). Earlier versions (3.12.xx) were numbered one step per build.
+
+## [3.14.02] - A doorbell press is one ring; the zone list is confirmed
+
+*A respin of 3.14.01, which was installed for testing but never published: 3.14.02 is the first 3.14 release. Everything in the 3.14.01 entry below is in it.*
+
+- **One press of a doorbell is now one ring, even when Protect reports it as two events.** On a real doorbell one press produced two ring events with different ids, started
+  about 0.3 s apart and reported 0.907 s apart, so *Doorbell Ring* fired twice (and `lastDoorbellRing` moved twice, which a HomeKit bridge announces as two rings). The plugin
+  already ignored repeat messages for the same event id, which cannot catch two different ids. A second ring on the same camera within 3 seconds of the last one acted on is now
+  treated as the same press: no states, no trigger and no clear-timer. The window runs from the last ring that counted, so a genuine second press a few seconds later still
+  fires, and each doorbell has its own window.
+- **The firewall zone list is confirmed on a UDM Pro** (Network 11.2.51): the Event Log lists "Firewall zones: Internal, External, Gateway, Vpn, Hotspot, Dmz" (the app's own
+  `firewall/zone` route answered; the official-API fallback was not needed). It is still unconfirmed on other gateways.
+- Tests: 790 pass (780 + 10 new). Four existing ring tests modelled a second press as another event in the same instant; they now space the presses seconds apart.
+
+## [3.14.01] - The 3.12 series rolled up: networks as devices, switches, VPN, speed tests, zones
+
+*Never published on its own (superseded by 3.14.02, which adds the doorbell fix). The version moved from 3.12.55 to 3.14.01 because the work since the last stable release
+(3.12.33) is far more than a run of fixes; the detailed entries for every step are below.*
+
+What it adds since 3.12.33, in short:
+- **Your network as devices:** networks and VLANs, Wi-Fi networks (with client counts), VPNs and each internet connection (active, standby, offline), all with their firewall
+  zone, updating the moment UniFi changes them.
+- **On/off switches for a VPN or an ordinary network** that cannot cut Indigo off from UniFi, respect read-only mode, and read the result back from the controller.
+- **VPN status:** a VPN connection shows connected / since when / rates; a VPN server shows who is connected, with *User Connected* and *User Disconnected* triggers.
+- **Speed tests:** results from the gateway's own messages, a *Speed Test Completed* trigger and a *Run Speed Test* action.
+- **New-client alerts, port devices on gateways and switches (issue #11), WAN failover triggers, and background device-creating buttons** that no longer time out.
+- **Protect:** per-event detection tracking (audio, overlapping), the right sensor fields, optional smart-detections-as-motion and automatic RTSP streams, and a steadier
+  stream check; UNAS reboot and shutdown report failures honestly.
+- **Secrets hidden** in every dump and log (keys, passwords, public addresses, your location); a **Capture controller messages** diagnostic; triggers that fire only
+  after the states they relate to are written; and a README that describes the release it ships with.
+
+Fixed in this build after a tester's report on a UCG Fiber (issue #11):
+- **"Gateway: Speed Test Completed" did not fire for the first speed test on a gateway that had never run one.** The trigger only fired when an earlier result had been seen to
+  compare with, and such a gateway has nothing to re-send, so its first test had no baseline (the tester thought "Any device" versus a specific gateway was the cause; both
+  match). A test the plugin *watched run* is now new by definition. A result merely seen when the plugin starts still does not fire, and the controller's re-sends of a result
+  still don't fire it again.
+- **A VPN server's `clientCount` stayed 0 while a phone was connected**, because a VPN user is not an ordinary client. For a VPN server it is now the number of VPN users
+  connected (it is 0 when the server is switched off); VPN connections and ordinary networks still count ordinary clients.
+- Tests: 780 pass (766 + 14 new, 11 of which fail on the earlier build). The speed-test tests now use the plugin's real trigger matching with Any / a specific gateway /
+  another gateway / a disabled trigger, instead of replacing it with a stub.
+
+## [3.12.55] - Firewall zone names
+
+*3.12.53 and 3.12.54 were never released on their own; a release that includes this one includes them.*
+
+- **Network, VPN, network-switch, WAN and firewall-policy devices now show the firewall zone.** Network, VPN, network-switch and WAN devices get a `zoneName` state
+  (Internal, External, VPN, Hotspot, DMZ, Gateway, or one you made); a firewall policy device gets `sourceZone` and `destinationZone`. On a UDM Pro the LANs sit in
+  Internal, the internet lines and VPN *connections* in External, and the VPN *servers* in VPN. Your records already carried the ids (`firewall_zone_id` on a network,
+  `source.zone_id` / `destination.zone_id` on a policy); what was missing was the zone list.
+- **The zone list is read two ways, defensively.** First the way the UniFi app asks for it (v2 `firewall/zone`), then, if that gives nothing, through the official
+  Integration API (`/v1/sites/{siteId}/firewall/zones`, for the site called "default"). Both addresses are documented by other projects; **neither had been seen on a
+  controller when this was written**, so each field is read in either shape, and a failure just leaves the zone states blank (nothing else is affected). The list is kept for
+  10 minutes; if it can't be read it is retried every 5 minutes, and an older good list is kept through a failed read.
+- **The Event Log says whether it worked, once:** "Firewall zones: Internal, External, VPN ..." when the list is read (and again if it changes), or "Firewall zone names are
+  not available from this controller ... so the zone states stay blank" if it can't be.
+- A network is named by its own zone id, or - if that id isn't in the list - by the zone that lists it.
+- Tests: 766 pass (the zone tests add 21, all of which fail on the 3.12.54 code; the VPN-user tests were rewritten and grew by 5 - see 3.12.54).
+
+## [3.12.54] - Who is connected to a VPN server, with connect and disconnect triggers
+
+*3.12.53 was never released on its own; a release that includes this one includes it.*
+
+- **A VPN server's device now shows who is connected.** The controller sends `vpn-users:sync` about every 30 seconds while anyone is on a VPN server (WireGuard,
+  L2TP, OpenVPN), with a record per user: the label you gave them in UniFi (`display_name`), their tunnel address, when the session began, `uptime`, and live
+  rates. (Captured from a real controller while a phone connected to a WireGuard server.) The **UniFi VPN Network** device for that server gets new states:
+  `connectedUsers`, `connectedUserNames` (e.g. "Alice, Bob"), `lastUserName`, `lastUserEvent` and `lastUserEventAt`, and its existing `connected` (true while at
+  least one user is online), `connectionStatus` ("connected" / "no users"), `connectedSince` (the earliest current session) and `rxKbps` / `txKbps` (the users'
+  rates added up, seen from the gateway) now work for servers as they did for VPN connections. A server switched off reads no users straight away.
+- **New triggers: VPN: User Connected and VPN: User Disconnected** (for any VPN server or one you choose). The states above, including who it was, are written
+  *before* the trigger fires, so its action can read them. A user's public address is never put in a state or the log.
+- **A disconnect is announced by the controller** with a record whose status is `offline` (it keeps the user and network, but has no start time, uptime or rates), within
+  about half a minute of the user leaving; *User Disconnected* fires then. As a safety net, a user not reported for about 80 seconds (two missed reports) is treated as gone
+  too. A new session for the same user (a different `assoc_time`, as after an offline record) is announced as a connect.
+- **`uptime` is not the length of a session.** For WireGuard it is the time since the last key exchange, so it resets to a few seconds every couple of minutes while the
+  session carries on (the same `assoc_time`); that is correctly ignored. `assoc_time` is when the session began.
+- **Restart-safe:** someone whose session began more than 90 seconds before the plugin first saw it (compared by `assoc_time`, not `uptime`) is shown but not announced, so a
+  plugin restart does not fire *User Connected*.
+- Tests: 18 in `tests/test_vpn_users.py`, built from the real records (online, offline and the uptime reset, as captured). They were rewritten after the first version
+  assumed `uptime` was a session's length and that a disconnect was never announced; "a restart just after a key exchange" fails on that first version.
+
+## [3.12.53] - States are written before triggers fire; networks update the instant they change
+
+- **A camera's states are now written BEFORE its triggers fire.** Two Protect handlers fired the trigger first and wrote the states afterwards: the
+  official events handler (smart detections - person, vehicle, animal, package - audio detections, and a doorbell ring) and the fast motion path. A
+  trigger's action starts straight away and can read the camera's states (a condition, a script, a notification that inserts a state), so for a few
+  milliseconds it could see the previous event's values. The states (and their mirror onto a Package Camera) are now written first, and a state write
+  that fails is caught, so it can never stop a trigger from firing. No problem from the old order was ever reported; this is a correctness fix.
+  Every other place that fires a trigger already wrote first. A test now reads the plugin's own code and fails if any function ever fires a trigger and
+  then writes states, so it cannot creep back.
+- **Network devices update the moment a network changes.** The controller sends `networkconf:sync` with the complete network record the instant one
+  changes (seen when the on/off switch was pressed, and for an edit in the UniFi app). The matching network, VPN and network-switch devices are
+  updated from it at once; the network itself comes from the message, and the client counts are asked for once. (The once-a-minute refresh stays as the
+  safety net.) A VPN network switched off reads not connected straight away.
+- Tests: 726 pass (710 from 3.12.52 + 16 new). 12 of the 15 in the new file fail on the 3.12.52 code, including the whole-plugin guard.
+
 ## [3.12.52] - Checked on a real controller; the switch says the gateway needs up to ~30 seconds
 
 *Everything new since 3.12.43 was tried on one real controller (a UDM Pro running Network 11.2.51, Protect and Access) before this release. 3.12.44 to 3.12.51 were never released on their own; a release that includes this one includes them.*

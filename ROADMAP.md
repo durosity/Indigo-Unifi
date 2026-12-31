@@ -32,8 +32,7 @@ report: the device-creating dialog buttons now run in the background so Indigo's
 Wi-Fi devices show their client count and update instantly (`wlanconf:sync`); VPN switches show a VPN connection's status and rates
 (`vpn-connection:sync`); **Capture controller messages** logs samples and the end of a burst of messages the plugin doesn't use. Findings:
 a firewall policy change sends no message (stays on the once-a-minute refresh). Done in 3.12.51: speed-test results from the messages (units confirmed: Mbps), a *Speed Test Completed* trigger and a *Run Speed Test*
-action (works on a real controller). Still to do, from the capture: who is connected to a VPN *server* (a phone connecting to
-WireGuard); instant updates for port forwards and networks (the messages for those haven't been seen yet).
+action (works on a real controller). Still to do, from the capture: (who is connected to a VPN *server* was done in 3.12.54); instant updates for port forwards (the message for those hasn't been seen yet; networks got theirs in 3.12.53 from `networkconf:sync`).
 
 ## Done in 3.12.45 to 3.12.47: switching a network on or off
 
@@ -49,9 +48,8 @@ paused/resumed). Still to do: allow a site-to-site VPN and a "vlan-only" network
 
 Read-only **UniFi WAN Connection** devices (active / standby / offline, latency, availability, uptime, rate), three
 triggers, an immediate refresh on a failover event, and speed-test states on the gateway device. Done since: speed-test units confirmed
-(Mbps) and a "Run speed test" action (3.12.51). Still to do: showing each connection's firewall zone name (a UDM Pro's zones are Internal,
-External, Gateway, VPN, Hotspot and DMZ, and its VPN *connections* sit in External while its VPN *servers* sit in VPN; the address the plugin would
-read them from has not been confirmed, so first a read-only "dump firewall zones" button).
+(Mbps) and a "Run speed test" action (3.12.51). Done in 3.12.55: each connection's firewall zone name (a UDM Pro's zones are Internal, External, Gateway, VPN, Hotspot and DMZ; its VPN *connections* sit in External
+while its VPN *servers* sit in VPN). Its zone list is read two ways (the app's own address, then the official API's) - neither confirmed on a controller yet.
 
 ## Done in 3.12.36 (requested in issue #11): networks and VLANs
 

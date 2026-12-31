@@ -4,7 +4,7 @@ Thank you for trying a pre-release. This page says what is new, how to check eac
 send back. Not everything applies to every setup: skip anything you don't have (no 5G backup, no Protect sensors ...).
 
 **First:** install the pre-release (download `UniFi.indigoPlugin.zip` from the release page, unzip, double-click), then check
-the Event Log says `Starting UniFi Plugin v3.12.52` (or whichever version you installed).
+the Event Log says `Starting UniFi Plugin v3.14.02` (or whichever version you installed).
 Your devices, triggers and settings are kept. **Every feature below is read-only unless it says otherwise.**
 
 ## Things to try
@@ -32,6 +32,12 @@ Your devices, triggers and settings are kept. **Every feature below is read-only
 - **Dump safety** - press *Dump Device Payload to Log* on your **gateway** device and read the output. It must not show
   your public IP address, your city, your latitude/longitude, or any key. **Tell me at once if it does.**
 
+### Firewall zones (new; confirmed on a UDM Pro, other gateways please check)
+- Soon after the plugin starts, the Event Log should say **"Firewall zones: Internal, External, ..."**. Then a network, VPN or WAN device's *Firewall Zone* state and a
+  firewall policy device's *Source Zone* and *Destination Zone* should name the zone (compare with Settings > Policy Engine > Zones in the UniFi app).
+- If instead it says **"Firewall zone names are not available from this controller"**, tell me your Network version and your gateway model: the zone states stay blank
+  and nothing else is affected.
+
 ### Help us see what your controller sends (new diagnostic)
 - Tick **Capture controller messages** on the controller dialog. Then, one at a time: **connect a phone to your VPN** (if you have a
   VPN server), **run a speed test** in the UniFi app, **switch a Wi-Fi network off and on**, and **change a firewall or port-forward
@@ -39,7 +45,7 @@ Your devices, triggers and settings are kept. **Every feature below is read-only
   This is how new features (who is connected to a VPN, speed-test results, instant updates) get built on what your controller really
   sends, not on a guess.
 - **Wi-Fi devices** now show how many devices are on that Wi-Fi name (compare one with the UniFi app's client list), and change the moment you switch a Wi-Fi network off or on in the UniFi app.
-- **VPN connections** (a VPN client such as NordVPN): the VPN device shows whether it is connected, since when, its tunnel address and live rates. If you run a VPN *server*, connecting a phone to it while the capture is on tells us what the controller says about who is connected.
+- **VPN connections** (a VPN client such as NordVPN): the VPN device shows whether it is connected, since when, its tunnel address and live rates. **If you run a VPN server** (WireGuard, L2TP, OpenVPN): connect a phone to it from outside your Wi-Fi, wait a minute, then disconnect. The VPN device for that server should show your label under *Connected User Names* (*Connected Users* 1), a trigger *VPN: User Connected* should fire, and within about half a minute of you disconnecting, *VPN: User Disconnected*. Tell me what you see, especially if the disconnect is slow or never arrives.
 
 ### Switching networks on and off (works on the author's controller; the gateway takes up to ~30 seconds to apply a change)
 - **A VPN** - run *Discover Networks / VLANs (wired and VPN)*: each VPN network (a VPN server, or a connection such as NordVPN)
