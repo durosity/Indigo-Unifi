@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<MenuItems>
+	<MenuItem id="probeSystemLog">
+		<Name>Diagnostic: look for Teleport and VPN entries in the controller's system log</Name>
+		<CallbackMethod>probeSystemLogMenu</CallbackMethod>
+	</MenuItem>
+</MenuItems>

@@ -571,7 +571,7 @@
 				<List class="self" filter="" method="getVpnDeviceList"/>
 			</Field>
 			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
-				<Label>Fires when someone connects to one of your VPN servers (WireGuard, L2TP, OpenVPN). Who it was is in the server device's Last User states, which are written before the trigger fires. A user who was already connected when the plugin started does not fire it.</Label>
+				<Label>Fires when someone connects to one of your VPN servers (WireGuard, L2TP, OpenVPN) or to Teleport. Who it was is in the server device's Last User states, which are written before the trigger fires. A user who was already connected when the plugin started does not fire it.</Label>
 			</Field>
 		</ConfigUI>
 	</Event>
@@ -584,7 +584,7 @@
 				<List class="self" filter="" method="getVpnDeviceList"/>
 			</Field>
 			<Field id="helpText" type="label" fontSize="small" fontColor="darkgray">
-				<Label>Fires when someone disconnects from one of your VPN servers. The controller announces it within about half a minute; if it ever doesn't, a user it stops reporting for about 80 seconds is treated as gone.</Label>
+				<Label>Fires when someone disconnects from one of your VPN servers or from Teleport. The controller announces it within about half a minute (Teleport: about 30 seconds after the client has gone); if it ever doesn't, a user it stops reporting for about 80 seconds is treated as gone.</Label>
 			</Field>
 		</ConfigUI>
 	</Event>

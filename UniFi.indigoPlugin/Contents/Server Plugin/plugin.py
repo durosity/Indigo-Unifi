@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.14.02
+# Version: 3.15.04
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -74,7 +74,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.14.02"
+PLUGIN_VERSION       = "3.15.04"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -282,6 +282,13 @@ NETWORK_WS_HANDLED      = frozenset({"device:update", "device:sync", "sta:connec
 # "offline". As a safety net, a user not reported for VPN_USER_STALE_SEC (about two missed reports) is treated as gone too. `uptime` is NOT the length of a session (for
 # WireGuard it is the time since the last key exchange and resets every couple of minutes); `assoc_time` is when the session began. A session that began more than
 # VPN_USER_NEW_MAX_AGE_SEC before it was first seen was already connected (e.g. when the plugin restarted) and does not fire "User Connected".
+# Teleport (UniFi's own VPN, joined with the WiFiman app) is NOT on the live message feed (3.15.01 showed that on a real controller) but is in the controller's system log (3.15.02
+# found how to read it). A Teleport device reads that log every TELEPORT_POLL_SEC. The first read looks back TELEPORT_LOOKBACK_SEC to see who is connected now, and announces nothing for it.
+TELEPORT_POLL_SEC          = 20
+TELEPORT_LOOKBACK_SEC      = 24 * 3600
+TELEPORT_SETTING_TTL_SEC   = 600
+TELEPORT_EVENT_CONNECTED    = "TELEPORT_CLIENT_CONNECTED"
+TELEPORT_EVENT_DISCONNECTED = "TELEPORT_CLIENT_DISCONNECTED"
 # Firewall zone names (Internal, External, VPN ...): the zone list changes rarely, so it is read once and kept; if it can't be read it is retried
 # less often, and any older good list is kept.
 ZONES_TTL_SEC               = 600
@@ -463,12 +470,19 @@ def is_read_only():
     return _READ_ONLY["enabled"]
 
 
+# The only POSTs read-only mode lets through: asking the controller's system log a question (the request needs a body, so it is a POST, but nothing is changed). Every other
+# POST, PUT, PATCH and DELETE is still refused.
+_READ_ONLY_SAFE_POSTS = ("/system-log/all", "/system-log/count")
+
+
 def _check_writable(method, what):
     """Raise UnifiReadOnlyError if read-only mode is on and this is a write."""
     if _READ_ONLY["enabled"] and str(method).upper() not in _READ_SAFE_METHODS:
         # Strip any query string - it can carry ids/tokens, and the path
         # alone says what was blocked.
         target = str(what).split("?", 1)[0]
+        if str(method).upper() == "POST" and target.endswith(_READ_ONLY_SAFE_POSTS):
+            return
         raise UnifiReadOnlyError(f"Read-only mode is on - not sending {method} {target}")
 
 
@@ -948,6 +962,35 @@ _KNOWN_EVENT_KEYS = frozenset({
 # can be promoted from legacy to integration as the official API expands.
 # ============================================================================
 
+def _teleport_entry(entry):
+    """A Teleport connect or disconnect from the controller's system log as {"id", "kind", "ts", "cid", "name", "ip", "seconds", "up", "down"} (kind is "connected" or
+    "disconnected"; ts is milliseconds since 1970; seconds, up and down - the session length and the bytes each way - are only on a disconnect), or None for any other
+    entry. Read defensively: the shape is what a real controller returned in 3.15.02, and anything missing just reads as blank."""
+    if not isinstance(entry, dict):
+        return None
+    kind = {TELEPORT_EVENT_CONNECTED: "connected", TELEPORT_EVENT_DISCONNECTED: "disconnected"}.get(entry.get("event"))
+    if not kind:
+        return None
+    params = entry.get("parameters") if isinstance(entry.get("parameters"), dict) else {}
+
+    def param(key):
+        value = params.get(key)
+        return value if isinstance(value, dict) else {}
+
+    def number(value):
+        try:
+            return int(float(str(value)))
+        except (TypeError, ValueError):
+            return None
+
+    client = param("CLIENT")
+    name = str(client.get("name") or "").strip()[:60] or "unnamed user"
+    cid = str(client.get("id") or name)
+    ts = number(entry.get("timestamp")) or 0
+    return {"id": str(entry.get("id") or f"{entry.get('event')}:{cid}:{ts}"), "kind": kind, "ts": ts, "cid": cid, "name": name, "ip": str(param("IP").get("name") or ""),
+            "seconds": number(param("DURATION").get("id")), "up": number(param("DATA_UP").get("id")), "down": number(param("DATA_DOWN").get("id"))}
+
+
 class UnifiNetworkAPI:
     """UniFi Network API - Integration API where possible, legacy bridge elsewhere."""
 
@@ -1285,6 +1328,113 @@ class UnifiNetworkAPI:
         if not site:
             return []
         return self._zone_list(self._integration_request("GET", f"/proxy/network/integration/v1/sites/{site['id']}/firewall/zones?limit=200"))
+
+    # ------------------------------------------------------------------
+    # Diagnostic: the controller's system log (what the UniFi Logs page shows)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _describe_system_log_reply(reply):
+        """Summarise whatever a system-log request returned, without assuming its shape: {"keys", "count", "teleport", "vpn", "sample"}. `sample` is up to two entries
+        (those mentioning Teleport first, then VPN, then the first), each redacted and cut short. Never raises."""
+        out = {"keys": [], "count": None, "teleport": 0, "vpn": 0, "sample": []}
+        try:
+            entries = None
+            if isinstance(reply, list):
+                entries = reply
+            elif isinstance(reply, dict):
+                out["keys"] = sorted(str(k) for k in reply)[:20]
+                for key in ("data", "entries", "events", "items", "logs", "results"):
+                    if isinstance(reply.get(key), list):
+                        entries = reply[key]
+                        break
+                if entries is None:
+                    lists = [v for v in reply.values() if isinstance(v, list)]
+                    entries = max(lists, key=len) if lists else None
+            if entries is None:
+                if reply is not None:
+                    out["sample"] = [json.dumps(redact_payload(reply), default=str)[:1500]]
+                return out
+            out["count"] = len(entries)
+            texts = [json.dumps(e, default=str) for e in entries]
+            out["teleport"] = sum(1 for t in texts if "eleport" in t)
+            out["vpn"] = sum(1 for t in texts if "vpn" in t.lower())
+            ranked = [e for e, t in zip(entries, texts) if "eleport" in t] + [e for e, t in zip(entries, texts) if "eleport" not in t and "vpn" in t.lower()] + list(entries)
+            seen, picked = set(), []
+            for e in ranked:
+                if id(e) not in seen:
+                    seen.add(id(e))
+                    picked.append(e)
+                if len(picked) == 2:
+                    break
+            out["sample"] = [json.dumps(redact_payload(e), default=str)[:1500] for e in picked]
+        except Exception as e:                       # a diagnostic must never be the thing that fails
+            out["sample"] = [f"(could not summarise the reply: {e})"]
+        return out
+
+    def probe_system_log(self, window_sec=1800):
+        """[V2 diagnostic] Ask the controller for its system log the ways the UniFi Logs page is thought to, and report what each returned: a list of
+        {"call", "ok", "error" or the _describe_system_log_reply fields}. Teleport connections appear on that page but not on the live message feed the plugin
+        listens to, so this is how we found out what they look like (3.15.02). Read-only mode lets the two system-log POSTs through (they only read); anything it
+        still refuses is reported as skipped. Never raises: a failed call is a result."""
+        now = int(time.time() * 1000)
+        window = {"timestampFrom": now - int(window_sec) * 1000, "timestampTo": now}
+        v2 = f"/proxy/network/v2/api/site/{self.site}"
+        probes = (
+            ("system-log/all (VPN category)", "POST", f"{v2}/system-log/all", dict(window, pageNumber=0, pageSize=20, categories=["VPN"])),
+            ("system-log/all (every category)", "POST", f"{v2}/system-log/all", dict(window, pageNumber=0, pageSize=50)),
+            ("system-log/count", "POST", f"{v2}/system-log/count", dict(window)),
+            ("system-log/filter-data", "GET", f"{v2}/system-log/filter-data", None),
+            ("legacy stat/event (newest 30)", "GET", f"/proxy/network/api/s/{self.site}/stat/event?_limit=30&_sort=-time", None),
+        )
+        results = []
+        for label, method, path, body in probes:
+            result = {"call": f"{method} {path.split('?')[0].replace('/proxy/network', '')} ({label})", "ok": False}
+            try:
+                _check_writable(method, path)
+                result.update(self._describe_system_log_reply(self._legacy_request(method, path, data=body)))
+                result["ok"] = True
+            except UnifiReadOnlyError:
+                result["error"] = "skipped: read-only mode is on and blocks this request"
+            except Exception as e:
+                result["error"] = str(e)[:300]
+            results.append(result)
+        return results
+
+    def get_system_log(self, categories=None, since_ms=None, page_size=100, max_pages=3):
+        """[V2] Entries of the controller's system log (the log the UniFi Logs page shows), newest first, optionally only some categories (for example "VPN") and only
+        those since a time (milliseconds since 1970; a day back if not given). Confirmed on a real controller in 3.15.02 (ROADMAP.md, Findings). Reads up to `max_pages`
+        pages of `page_size`. Raises if a request fails."""
+        now = int(time.time() * 1000)
+        entries, page = [], 0
+        while page < max_pages:
+            body = {"timestampFrom": int(since_ms) if since_ms is not None else now - 24 * 3600 * 1000, "timestampTo": now, "pageNumber": page, "pageSize": page_size}
+            if categories:
+                body["categories"] = list(categories)
+            reply = self._legacy_request("POST", f"/proxy/network/v2/api/site/{self.site}/system-log/all", data=body)
+            data = reply.get("data") if isinstance(reply, dict) else None
+            entries += [e for e in (data or []) if isinstance(e, dict)]
+            pages = reply.get("total_page_count") if isinstance(reply, dict) else None
+            page += 1
+            if not isinstance(pages, int) or page >= pages:
+                break
+        return entries
+
+    def get_teleport_setting(self):
+        """[LEGACY] The controller's Teleport setting ({"enabled", "subnet_cidr", ...}), or {} if it cannot be read. Asked for directly (`get/setting/teleport`) and then
+        by picking it out of the whole settings list. Neither address is confirmed on a controller yet, so a failure is not an error. Never raises."""
+        site = self.site
+        for path, pick in ((f"/proxy/network/api/s/{site}/get/setting/teleport", None), (f"/proxy/network/api/s/{site}/get/setting", "teleport")):
+            try:
+                reply = self._legacy_request("GET", path)
+            except Exception as e:
+                if getattr(self, "logger", None):
+                    self.logger.debug(f"Teleport setting: {path.rsplit('/', 1)[-1]} failed: {e}")
+                continue
+            for rec in (reply.get("data") if isinstance(reply, dict) else None) or []:
+                if isinstance(rec, dict) and (pick is None or rec.get("key") == pick):
+                    return rec
+        return {}
 
     def set_firewall_policy_enabled(self, policy_id, enabled):
         """[V2] Enable/disable a firewall policy.
@@ -3808,6 +3958,8 @@ class Plugin(indigo.PluginBase):
             self._setup_vlannetwork_link(dev)
         elif type_id == "wanConnection":
             self._setup_wan_link(dev)
+        elif type_id == "teleportServer":
+            self._setup_teleport_link(dev)
         elif type_id == "threadBorderRouter":
             self._setup_threadrouter_link(dev)
         elif type_id == "trafficRoute":
@@ -4667,6 +4819,8 @@ class Plugin(indigo.PluginBase):
                 self._setup_vlannetwork_link(dev)
             elif type_id == "wanConnection":
                 self._setup_wan_link(dev)
+            elif type_id == "teleportServer":
+                self._setup_teleport_link(dev)
             elif type_id == "threadBorderRouter":
                 self._setup_threadrouter_link(dev)
             elif type_id == "trafficRoute":
@@ -6259,6 +6413,7 @@ class Plugin(indigo.PluginBase):
             if self._debug:
                 self.logger.debug(f"RTSP URL re-sync error: {e}")
         self._flush_message_capture(controller, now)
+        self._poll_teleport(controller, now)
         try:
             self._expire_vpn_users(controller, now)
         except Exception as e:
@@ -6571,6 +6726,40 @@ class Plugin(indigo.PluginBase):
     # WebSocket handlers
     # ------------------------------------------------------------------
 
+    def probeSystemLogMenu(self):
+        """Plugins > UniFi menu: ask each connected controller for the last 30 minutes of its system log and log what comes back (see
+        UnifiNetworkAPI.probe_system_log). Runs in the background, one controller at a time, so Indigo's menu never waits on the network."""
+        targets = [(cid, c) for cid, c in self.controllers.items() if c.get("network_api")]
+        if not targets:
+            self.logger.warning("[System log probe] no UniFi Network controller is connected, so there is nothing to ask")
+            return
+        for cid, controller in targets:
+            cdev = controller.get("device")
+            name = cdev.name if cdev is not None else f"controller {cid}"
+            self.logger.info(f"[System log probe] {name}: asking for the last 30 minutes of its system log (the log the UniFi Logs page shows) ...")
+            threading.Thread(target=self._run_system_log_probe, args=(cid, name), daemon=True).start()
+
+    def _run_system_log_probe(self, controller_id, name):
+        try:
+            api = (self.controllers.get(controller_id) or {}).get("network_api")
+            if api is None:
+                return
+            for r in api.probe_system_log():
+                if r.get("ok"):
+                    head = f"{r['call']}: answered"
+                    if r.get("count") is not None:
+                        head += f", {r['count']} entries ({r.get('teleport', 0)} mention Teleport, {r.get('vpn', 0)} mention VPN)"
+                    if r.get("keys"):
+                        head += f"; keys: {', '.join(r['keys'])}"
+                    self.logger.info(f"[System log probe] {name}: {head}")
+                    for s in r.get("sample") or []:
+                        self.logger.info(f"[System log probe] {name}:     sample: {s}")
+                else:
+                    self.logger.info(f"[System log probe] {name}: {r['call']}: {r.get('error', 'no answer')}")
+            self.logger.info(f"[System log probe] {name}: done")
+        except Exception as e:
+            self.logger.warning(f"[System log probe] {name}: could not finish: {e}")
+
     def _message_capture_enabled(self, controller):
         cdev = controller.get("device") if controller else None
         return cdev is not None and _prop_true(cdev.pluginProps.get("captureControllerMessages", False))
@@ -6745,6 +6934,115 @@ class Plugin(indigo.PluginBase):
             name = z["by_network"].get(str(network_id), "")
         return name
 
+    def _setup_teleport_link(self, dev):
+        cid, controller = self._get_controller(dev)
+        if not controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Waiting for controller"}])
+            return
+        if "network_api" not in controller:
+            self._apply_device_states(dev, [{"key": "status", "value": "Error: Network not enabled"}])
+            return
+        controller["teleport_device"] = dev.id
+        controller["teleport"] = {"users": {}, "seen": [], "last_ts": 0, "polled": 0.0, "ready": False, "setting_at": 0.0, "setting": {}, "last_event": None, "session": None, "error": None}
+        self._apply_device_states(dev, [{"key": "status", "value": "Reading the controller's system log..."}])
+
+    def _poll_teleport(self, controller, now):
+        """For a Teleport device: read the controller's system log for Teleport connects and disconnects (they are not on the live feed), at most every TELEPORT_POLL_SEC.
+        The first read looks back TELEPORT_LOOKBACK_SEC to learn who is connected now and announces nothing; every read after that announces what is new. Never raises."""
+        try:
+            dev_id, st, api = controller.get("teleport_device"), controller.get("teleport"), controller.get("network_api")
+            if not dev_id or st is None or api is None or dev_id not in indigo.devices or now - st["polled"] < TELEPORT_POLL_SEC:
+                return
+            st["polled"] = now
+            dev = indigo.devices[dev_id]
+            if now - st["setting_at"] >= TELEPORT_SETTING_TTL_SEC:
+                st["setting_at"] = now
+                try:
+                    st["setting"] = api.get_teleport_setting() or st["setting"]
+                except Exception as e:
+                    self.logger.debug(f"Teleport setting could not be read: {e}")
+            since_ms = max(0, st["last_ts"] - 60000) if st["ready"] else int((now - TELEPORT_LOOKBACK_SEC) * 1000)
+            try:
+                entries = api.get_system_log(categories=["VPN"], since_ms=since_ms, page_size=100, max_pages=3)
+            except Exception as e:
+                message = str(e)[:200]
+                self._apply_device_states(dev, [{"key": "status", "value": f"Error: {message}"}])
+                if st["error"] != message:
+                    st["error"] = message
+                    self.logger.warning(f"{dev.name}: could not read the controller's system log: {message}")
+                return
+            st["error"] = None
+            announce = st["ready"]
+            self._apply_teleport_entries(controller, dev, st, entries, announce)
+            st["ready"] = True
+            self._write_teleport_states(dev, st)
+            if not announce:
+                self.logger.info(f"{dev.name}: reading the controller's system log; {len(st['users'])} connected now")
+        except Exception as e:
+            self.logger.debug(f"Teleport poll failed: {e}")
+
+    def _apply_teleport_entries(self, controller, dev, st, entries, announce):
+        """Apply Teleport connects and disconnects oldest first, ignoring any seen before (a read overlaps the last one by a minute). With `announce`, each one writes the
+        device's states and THEN fires the trigger, as the other VPN devices do, so the trigger's action reads them."""
+        parsed = sorted((e for e in map(_teleport_entry, entries) if e and e["id"] not in st["seen"]), key=lambda e: e["ts"])
+        for e in parsed:
+            st["seen"].append(e["id"])
+            del st["seen"][:-500]
+            st["last_ts"] = max(st["last_ts"], e["ts"])
+            if e["kind"] == "connected":
+                fire = e["cid"] not in st["users"]
+                st["users"][e["cid"]] = {"name": e["name"], "ip": e["ip"], "since": e["ts"]}
+            else:
+                st["users"].pop(e["cid"], None)
+                st["session"] = {"seconds": e["seconds"], "up": e["up"], "down": e["down"]}
+                fire = True
+            st["last_event"] = (e["name"], e["kind"], datetime.fromtimestamp(e["ts"] / 1000.0).strftime("%Y-%m-%d %H:%M:%S") if e["ts"] else "")
+            if announce and fire:
+                try:
+                    self._write_teleport_states(dev, st)
+                except Exception as ex:
+                    self.logger.debug(f"Teleport state write failed for {dev.name}: {ex}")
+                self.logger.info(f"{dev.name}: {e['name']} {e['kind']}")
+                self._fire_trigger("vpnUserConnected" if e["kind"] == "connected" else "vpnUserDisconnected", dev)
+
+    def _write_teleport_states(self, dev, st):
+        users = st["users"]
+        states = [
+            {"key": "status",             "value": "connected" if users else "no users"},
+            {"key": "connected",          "value": bool(users)},
+            {"key": "connectionStatus",   "value": "connected" if users else "no users"},
+            {"key": "connectedUsers",     "value": len(users)},
+            {"key": "clientCount",        "value": len(users)},
+            {"key": "connectedUserNames", "value": ", ".join(sorted(u["name"] for u in users.values()))},
+            {"key": "connectedSince",     "value": self._sensor_time(min(u["since"] for u in users.values()) / 1000.0) if users and all(u["since"] for u in users.values()) else ""},
+        ]
+        if st["last_event"]:
+            states += [{"key": "lastUserName", "value": st["last_event"][0]}, {"key": "lastUserEvent", "value": st["last_event"][1]}, {"key": "lastUserEventAt", "value": st["last_event"][2]}]
+        if st["session"]:
+            states += [{"key": "lastSessionSeconds", "value": st["session"]["seconds"] if st["session"]["seconds"] is not None else 0},
+                       {"key": "lastSessionBytesUp", "value": st["session"]["up"] if st["session"]["up"] is not None else 0},
+                       {"key": "lastSessionBytesDown", "value": st["session"]["down"] if st["session"]["down"] is not None else 0}]
+        setting = st["setting"]
+        if setting:
+            states += [{"key": "enabled", "value": bool(setting.get("enabled"))}, {"key": "subnet", "value": str(setting.get("subnet_cidr") or "")}]
+        self._apply_device_states(dev, states)
+
+    def _discover_teleport(self, controller_id, controller, valuesDict, folder_id):
+        """Teleport is not a network record, so it is found through its setting: a Teleport device is made (once) when Teleport is switched on. If the setting cannot be read,
+        say how to add the device by hand. Never raises."""
+        try:
+            setting = controller["network_api"].get_teleport_setting()
+            if not setting:
+                self.logger.info("Teleport: its setting could not be read. If you use Teleport, add a device by hand (Devices > New > UniFi Teleport VPN) to see who is connected.")
+                return
+            if not setting.get("enabled"):
+                return
+            new_dev = self._create_or_skip(self._affix_name("VPN: Teleport", valuesDict), "teleportServer", {"controllerId": str(controller_id)}, folder=folder_id)
+            if new_dev:
+                self.logger.info(f"Created Teleport device: {new_dev.name}")
+        except Exception as e:
+            self.logger.debug(f"Teleport discovery failed: {e}")
+
     def _vpn_server_device(self, controller, network_id):
         dev_id = controller.get("vlan_networks", {}).get(network_id)
         if dev_id and dev_id in indigo.devices and indigo.devices[dev_id].deviceTypeId == "vpnNetwork":
@@ -6796,6 +7094,10 @@ class Plugin(indigo.PluginBase):
         users = controller.setdefault("vpn_users", {})
         for rec in records if isinstance(records, list) else []:
             if not isinstance(rec, dict) or not rec.get("id") or self._vpn_server_device(controller, rec.get("network_id")) is None:
+                if isinstance(rec, dict):
+                    # A VPN user of a network that has no Indigo device (Teleport has none; a server may not have been discovered yet). Nothing is done with it,
+                    # but with "Capture controller messages" on, a few redacted samples are logged so a feature can be built on what the controller really sends.
+                    self._capture_controller_message(controller, "vpn-users:sync (no matching device)", rec)
                 continue
             nid, uid = rec["network_id"], rec["id"]
             net_users = users.setdefault(nid, {})
@@ -9888,8 +10190,9 @@ class Plugin(indigo.PluginBase):
 
     def getVpnDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
         out = [(LIST_ID_ANY, "Any VPN")]
-        for d in indigo.devices.iter("self.vpnNetwork"):
-            out.append((str(d.id), d.name))
+        for d in indigo.devices.iter("self"):
+            if d.deviceTypeId in ("vpnNetwork", "teleportServer"):          # a VPN server or Teleport: both report who is connected
+                out.append((str(d.id), d.name))
         return out
 
     def getNetworkConfList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -10246,7 +10549,9 @@ class Plugin(indigo.PluginBase):
         folder is a device folder id (0/None = top level), as returned by _folder_for."""
         # Test for an existing device with the same key prop
         key_pairs = []
-        if "cameraId" in props:
+        if type_id == "teleportServer":
+            key_pairs = [("controllerId", props.get("controllerId", ""))]            # one Teleport device per controller, however it was made
+        elif "cameraId" in props:
             key_pairs = [("cameraId", props["cameraId"])]
         elif "sensorId" in props:
             key_pairs = [("sensorId", props["sensorId"])]
@@ -10628,6 +10933,7 @@ class Plugin(indigo.PluginBase):
                         if isinstance(n, dict) and n.get("_id") and n.get("purpose") != "wan"]
             created = 0
             had_read_only = []
+            had_switch = []
             folder_id = self._folder_for(valuesDict, controller_id)
             for n in networks:
                 name = self._vlan_network_values(n)["name"]
@@ -10641,12 +10947,21 @@ class Plugin(indigo.PluginBase):
                         continue
                     type_id, dev_name = "vpnNetwork", f"VPN: {name}"
                 else:
+                    # An ordinary network that already has a switch (added by hand, since a switch is never made by surprise) is already covered: a second,
+                    # report-only device for it would just be a duplicate of the same network.
+                    if any(d.deviceTypeId == "networkSwitch" and str(d.pluginProps.get("networkId", "")) == props["networkId"]
+                           for d in indigo.devices.iter("self")):
+                        had_switch.append(name)
+                        continue
                     type_id, dev_name = "vlanNetwork", f"Network: {name}"
                 new_dev = self._create_or_skip(self._affix_name(dev_name, valuesDict), type_id, props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created network device: {new_dev.name}")
             self.logger.info(f"Network discovery: {created} new device(s) created, {len(networks)} total")
+            if had_switch:
+                self.logger.info(f"{len(had_switch)} network(s) already have a switch device and were not given a read-only one: {', '.join(had_switch)}.")
+            self._discover_teleport(controller_id, controller, valuesDict, folder_id)
             if had_read_only:
                 self.logger.warning(
                     f"{len(had_read_only)} VPN network(s) already have a read-only 'UniFi Network (VLAN)' device and were not given a "

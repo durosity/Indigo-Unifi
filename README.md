@@ -20,7 +20,7 @@ Version 3.14 rolls up the 3.12 pre-releases (3.12.34 to 3.12.55) into one number
   to apply a change). It never switches off the network Indigo or the controller is on, only does the right kind of network, is blocked by read-only mode,
   and reads the result back from the controller.
 - **VPN.** A VPN connection (NordVPN, say) shows whether it is connected, since when, and its rates; a VPN server shows who is connected, with *User
-  Connected* and *User Disconnected* triggers.
+  Connected* and *User Disconnected* triggers; so does UniFi's own **Teleport** VPN, through a **UniFi Teleport VPN** device.
 - **Speed tests.** Results from the gateway's own messages (the moment a test finishes), a *Speed Test Completed* trigger and a *Run Speed Test* action.
 - **New-client alerts, firewall policy / route / port-forward devices, port devices on gateways and switches, and a Protect overhaul**: detections tracked per
   event (audio, overlapping), the right sensor fields, optional smart-detections-as-motion and automatic RTSP streams, a steadier stream check.
@@ -304,6 +304,11 @@ tunnel address and its live rates. For a VPN *server* (WireGuard, L2TP, OpenVPN)
 user to connect or leave) and the triggers **VPN: User Connected** and **VPN: User Disconnected** fire. UniFi announces a user leaving within about half a minute (and,
 if it ever doesn't, a user it stops reporting for about 80 seconds is treated as gone).
 
+A **UniFi Teleport VPN** device shows who is connected to your Teleport VPN (UniFi's own VPN, joined with the WiFiman app): `connectedUsers`, `connectedUserNames`, the last user
+to connect or leave, and the length and data of the last session. *Discover Networks / VLANs* makes it when Teleport is switched on, or add one by hand (Devices > New). The
+controller's live message feed does not report Teleport, so the plugin reads the controller's system log about every 20 seconds, and the same **VPN: User Connected** and
+**VPN: User Disconnected** triggers fire. UniFi notices a Teleport client has gone about 30 seconds after it left, so *User Disconnected* is that much later than the real disconnect.
+
 ### Capture controller messages (diagnostic)
 
 If you are asked to help check something the plugin doesn't handle yet (a VPN connecting, a speed test, a Wi-Fi change), tick
@@ -322,7 +327,7 @@ says they are not available the zone states stay blank and nothing else changes.
 WireGuard-Server, or a VPN connection such as NordVPN). It is a normal Indigo switch: Turn On / Turn Off / Toggle enable or disable
 the network in UniFi.
 
-**Ordinary networks.** To pause a LAN, VLAN or guest network, add a **UniFi Network Switch** (New Device). Everything on that network loses its connection while it is off. It will never switch off the network the UniFi controller
+**Ordinary networks.** To pause a LAN, VLAN or guest network, add a **UniFi Network Switch** (New Device). *Discover Networks / VLANs* skips any network that already has one, so it never makes a read-only copy beside it. Everything on that network loses its connection while it is off. It will never switch off the network the UniFi controller
 or the Indigo server is on (that would cut Indigo off from UniFi, and it could not switch it back on), and it refuses a WAN or
 anything it doesn't recognise.
 

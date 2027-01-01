@@ -6,8 +6,69 @@ public release.
 
 ## Versioning
 
-Versions are **X.YY.ZZ** (from 3.14.01 onward): **X** goes up for a feature change (and resets the rest: 4.00.01), **YY** for a bug-fix release (and resets ZZ: 3.15.01), and
-**ZZ** counts the builds of that release (a respin while it is being tested: 3.14.02). Earlier versions (3.12.xx) were numbered one step per build.
+Versions are **X.YY.ZZ** (from 3.14.01 onward): **X** is a major version (something big, such as the forthcoming UniFi Access changes, which will be 4.00.01), **YY** is a feature set (one body of
+work: all the Teleport work is 3.15.xx), and **ZZ** is the build number within it, counting up with every build, whether a diagnostic, a feature or a fix. YY only moves on (3.16.xx, starting at
+3.16.01) when work moves on to the next feature set. Earlier versions (3.12.xx) were numbered one step per build.
+
+## [3.15.04] - Discovery no longer duplicates a network that already has a switch
+
+*A further build in the Teleport feature set (3.15.xx), found while testing 3.15.03. Everything in 3.15.03, below, is in it.*
+
+- **Discover Networks / VLANs no longer makes a read-only "Network:" device for a network that already has a "UniFi Network Switch".** Discovery makes a report-only device for each ordinary network,
+  and a switch is only ever made by hand, so running discovery (as the Teleport test did) put a second, read-only device next to the switch you already had for the same network. It now skips such a
+  network and says so in one line ("N network(s) already have a switch device and were not given a read-only one: ..."). Nothing is ever deleted: devices that earlier runs made stay until you delete them.
+  A network with no switch still gets its read-only device, a VPN network still gets its switchable one, and a switch for a *different* network does not suppress anything.
+- Tests: 875 pass (868 + 7 new).
+
+## [3.15.03] - Teleport VPN users
+
+*A further build in the Teleport feature set (3.15.xx). Everything in 3.15.01 and 3.15.02, below, is in it.*
+
+- **A new "UniFi Teleport VPN" device shows who is connected to your Teleport VPN** (UniFi's own VPN, joined with the WiFiman app), and the existing **VPN: User Connected** and **VPN: User
+  Disconnected** triggers work with it. It shows whether anyone is connected, how many, who (the name set in UniFi), since when, the last user to connect or leave and when, and the length and data
+  (bytes each way) of the last session, plus whether Teleport is switched on and its subnet. Built on what 3.15.02 found on a real controller: Teleport is not on the live message feed but is in the
+  controller's system log, so the plugin reads that log (`POST .../system-log/all`, filtered to the VPN category) about every 20 seconds for a Teleport device, and for no other reason.
+- **The first read looks a day back to learn who is connected now and announces nothing;** after that each new connect or disconnect is announced, with the device's states written before the
+  trigger fires (as for the other VPN devices). A read overlaps the last by a minute and ignores anything it has seen, so nothing is announced twice. A failed read shows `Error: ...` in the
+  device's status, warns once for each different failure, keeps what was known, and recovers by itself.
+- **UniFi notices a Teleport client has gone about 30 seconds after it left**, so *User Disconnected* is that much later than the real disconnect. That is the controller's own delay and
+  the plugin cannot shorten it.
+- **Discover Networks / VLANs also makes the device** (named *VPN: Teleport*) when Teleport is switched on; a controller has at most one. If Teleport's setting cannot be read (that address is not
+  yet confirmed on a controller) it says so and how to add the device by hand (Devices > New > UniFi Teleport VPN).
+- **Read-only mode now lets the two system-log questions through** (`system-log/all` and `system-log/count`): they are POSTs only because they carry a body, and they change nothing. Every other
+  POST, PUT, PATCH and DELETE is still refused, and a test pins each.
+- **The release file is named in the form your other plugins use**, `UniFi.indigoPlugin.3.15.03.zip` (dots, never underscores, which the Plugin Store rejects); 3.15.01 had named it with a hyphen.
+- Tests: 868 pass (823 + 45 new).
+
+## [3.15.02] - A diagnostic for what Teleport looks like in the controller's system log
+
+*A further build of 3.15.01, which was never published on its own: numbered 3.15.02 because it continues the same Teleport work (X.YY.ZZ: YY is a feature set, here Teleport, and ZZ the build within it). Everything in 3.15.01, below, is in it.*
+
+- **A new Plugins menu item: "Diagnostic: look for Teleport and VPN entries in the controller's system log".** 3.15.01 showed on a real controller that a Teleport connection sends the plugin
+  nothing on the live message feed, although UniFi's *Logs* page records it. That page reads the controller's system-log store, and the address it uses could not be confirmed from outside the
+  controller, so the menu item asks directly: it requests the last 30 minutes of the system log five ways (filtered to the VPN category, unfiltered, a count, the list of filters and event names,
+  and the older event list) and logs, for each, what the controller answered, how many entries came back and how many mention Teleport, and a redacted sample. It only reads, and nothing runs
+  unless you choose it. Read-only mode lets its two system-log questions through, since they only read (see 3.15.03); every other POST is still refused. It never raises: a failed request is a result.
+- It is the plugin's first menu item (`MenuItems.xml`); the support report planned for 3.16.01 will sit beside it.
+- Tests: 823 pass (798 + 25 new).
+
+## [3.15.01] - A Teleport diagnostic, and a release file named with its version
+
+*Never published on its own (superseded by 3.15.02, which adds the system-log diagnostic). The first builds of a new feature set, Teleport (X.YY.ZZ: YY is a feature set and ZZ the build within it).*
+
+- **"Capture controller messages" now also logs VPN-user records that match none of your Indigo devices.** The controller reports who is connected to every VPN server in
+  one kind of message (`vpn-users:sync`), and the plugin skipped the records for a network it has no device for. Seen on a real controller: a Teleport client connected, UniFi's
+  own log recorded "Teleport: Client Connected", and the plugin could say nothing about it, because Teleport has no Indigo device and the message is one the plugin
+  handles, so it was neither used nor captured. With capture on, up to three redacted samples of such records are logged (and how often they keep arriving), so a Teleport
+  feature can be built on what the controller really sends. Nothing changes with capture off, and records for a network that does have a device behave exactly as before.
+- **Finding, on a real controller:** with this diagnostic on, a Teleport client connected and disconnected (UniFi's *Logs* page recorded both, with the tunnel address) and the plugin saw
+  *nothing*: no VPN-user record and no unfamiliar event. The controller's live message feed does not mention Teleport; the *Logs* page reads the controller's system-log store, a
+  different thing. A Teleport feature needs another source (see ROADMAP.md: a diagnostic that reads that log comes first). Teleport's *settings* do arrive, as a `setting:sync` message.
+- **The release file is named with its version** (`UniFi.indigoPlugin.<version>.zip`, for example `UniFi.indigoPlugin.3.15.03.zip`, in the form his other plugins use; every earlier release used `UniFi.indigoPlugin.zip`), so a browser or Finder cannot reuse an
+  older copy: a tester installed 3.12.28 by mistake that way. The contents are unchanged.
+- The docs say the firewall zone list is confirmed on a UDM Pro **and** a UCG Fiber, and ROADMAP.md now lists the planned releases (support report, Teleport, instant
+  port-forward updates, Protect lights and chimes, guest vouchers, site-to-site VPN switching, and the rest), one feature per release.
+- Tests: 798 pass (790 + 8 new).
 
 ## [3.14.02] - A doorbell press is one ring; the zone list is confirmed
 

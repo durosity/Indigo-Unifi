@@ -3467,4 +3467,96 @@
 		</States>
 		<UiDisplayStateId>status</UiDisplayStateId>
 	</Device>
+
+	<Device type="sensor" id="teleportServer">
+		<Name>UniFi Teleport VPN</Name>
+		<ConfigUI>
+			<Field id="controllerId" type="menu" defaultValue="">
+				<Label>Controller:</Label>
+				<List class="self" method="getControllerList"/>
+			</Field>
+			<Field id="sep1" type="separator"/>
+			<Field id="instructionsLabel" type="label" fontSize="small" alignWithControl="true">
+				<Label>Read-only: shows who is connected to your Teleport VPN (UniFi's own VPN, joined with the WiFiman app), when, and how much data the last session used. The controller's live feed does not report Teleport, so this reads the controller's system log about every 20 seconds. The controller notices a disconnect about 30 seconds after the client has gone, so "User Disconnected" is that much later than the real disconnect. Use the "VPN: User Connected" and "VPN: User Disconnected" triggers with this device.</Label>
+			</Field>
+		</ConfigUI>
+		<States>
+			<State id="status">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Status (connected / no users / error)</TriggerLabel>
+				<ControlPageLabel>Status</ControlPageLabel>
+			</State>
+			<State id="enabled">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>Teleport Enabled</TriggerLabel>
+				<ControlPageLabel>Enabled</ControlPageLabel>
+			</State>
+			<State id="subnet">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Teleport Subnet</TriggerLabel>
+				<ControlPageLabel>Subnet</ControlPageLabel>
+			</State>
+			<State id="connected">
+				<ValueType>Boolean</ValueType>
+				<TriggerLabel>Teleport Connected</TriggerLabel>
+				<ControlPageLabel>Connected</ControlPageLabel>
+			</State>
+			<State id="connectionStatus">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Connection Status</TriggerLabel>
+				<ControlPageLabel>Connection</ControlPageLabel>
+			</State>
+			<State id="connectedUsers">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Connected Users</TriggerLabel>
+				<ControlPageLabel>Users</ControlPageLabel>
+			</State>
+			<State id="clientCount">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Connected Users (count)</TriggerLabel>
+				<ControlPageLabel>Count</ControlPageLabel>
+			</State>
+			<State id="connectedUserNames">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Connected User Names</TriggerLabel>
+				<ControlPageLabel>Who</ControlPageLabel>
+			</State>
+			<State id="connectedSince">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Connected Since</TriggerLabel>
+				<ControlPageLabel>Since</ControlPageLabel>
+			</State>
+			<State id="lastUserName">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Last User To Connect/Disconnect</TriggerLabel>
+				<ControlPageLabel>Last User</ControlPageLabel>
+			</State>
+			<State id="lastUserEvent">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Last User Event</TriggerLabel>
+				<ControlPageLabel>Event</ControlPageLabel>
+			</State>
+			<State id="lastUserEventAt">
+				<ValueType>String</ValueType>
+				<TriggerLabel>Last User Event Time</TriggerLabel>
+				<ControlPageLabel>Event Time</ControlPageLabel>
+			</State>
+			<State id="lastSessionSeconds">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Last Session Length (seconds)</TriggerLabel>
+				<ControlPageLabel>Last Session (s)</ControlPageLabel>
+			</State>
+			<State id="lastSessionBytesUp">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Last Session Data Sent (bytes)</TriggerLabel>
+				<ControlPageLabel>Last Up (B)</ControlPageLabel>
+			</State>
+			<State id="lastSessionBytesDown">
+				<ValueType>Number</ValueType>
+				<TriggerLabel>Last Session Data Received (bytes)</TriggerLabel>
+				<ControlPageLabel>Last Down (B)</ControlPageLabel>
+			</State>
+		</States>
+		<UiDisplayStateId>status</UiDisplayStateId>
+	</Device>
 </Devices>

@@ -6,6 +6,75 @@ this plugin doesn't cover yet. Commit this file so it survives between work
 sessions - a prior version of this list (DOCS_TODO.md) was lost because it
 was never added to a release.
 
+## Planned releases
+
+Versions are **X.YY.ZZ**: **X** is a major version (something big: 4.00.01 will be the forthcoming UniFi Access changes), **YY** is a feature set, one body of work (all the Teleport work is
+3.15.xx), and **ZZ** is the build number within it, counting up with every build. The feature set only moves on (3.16.xx, starting at 3.16.01) when work moves on to the next one, so a diagnostic, a
+follow-up or a fix is simply the next build. One feature set at a time, in the order below; the numbers are a plan, not a promise. A feature that needs something seen on a real controller waits
+for that capture first.
+
+| Release | Feature | Needed before it can ship | Tested by |
+|---|---|---|---|
+| 3.16.01 | **Support report.** One click (a Plugin menu item and an action) writes a redacted summary to the Event Log: the plugin, Indigo, Python and macOS versions; each controller's model, Network and Protect versions, which parts are connected and how long since its last message; the zone list; device counts by type; which options are ticked; and the last warnings and errors. Secrets, public addresses and location are hidden by the same rules as the Dump buttons. | nothing | the owner |
+| 3.17.01 | **Instant port-forward updates**, instead of waiting up to a minute. | a capture of the message when a forward is switched on and off (the owner will switch the *Screens* forward on briefly) | the owner |
+| 3.18.01 | **Protect lights and chimes.** Device types for floodlights (on / off, brightness, motion) and chimes (ring, volume). The plugin already reads both from Protect and has nowhere to put them. | testers who own the hardware | testers needed |
+| 3.19.01 | **Guest vouchers.** A *Create voucher* action, and the voucher created / used events as triggers (they are only logged today). | a tester running a guest or hotspot network | testers needed |
+| 3.20.01 | **Switching a site-to-site VPN and a "vlan-only" network** on and off, like the VPN and network switches. | a controller that has one | testers needed |
+| to place | **Client devices: defaults and the Address column** (suggested by a tester, issue #11). Choose the default control mode and display when discovering clients (new ones start in *PoE Control* with *Connection Status*, so a long discovery run needs the same two changes on every device), and use the *Display* choice to fill Indigo's **Address** column so an IP address sorts, leaving the State column alone (it already follows the control mode: in *Block/Unblock* it reads Connected / Offline / Blocked). | nothing | the tester offered; the owner |
+| later | **UNAS firmware-update state; Access policies; app-blocking (DPI restriction) groups; UniFi smart-power outlets** (the controller's outlet events are only logged today). | each needs a closer look at what the controller offers | the owner for UNAS, Access and app-blocking; testers for outlets |
+| idea | Re-enable a disabled gateway automatically (see below), only if the warning proves not to be enough. | | |
+
+## Findings: the controller's system log (3.15.02 probe, UDM Pro, Network 11.2.51)
+
+The log the UniFi *Logs* page shows **can be read by the plugin**, with its usual legacy session and CSRF header: `POST /proxy/network/v2/api/site/{site}/system-log/all` with a JSON body of
+`timestampFrom` and `timestampTo` (milliseconds since 1970), `pageNumber` (from 0), `pageSize` and, optionally, `categories` (for example `["VPN"]`). It answers
+`{"data": [...], "page_number", "total_element_count", "total_page_count"}`. `POST .../system-log/count` with the same window answers per-category and per-event counts (for example
+`{"count": 1, "name": "TELEPORT_CLIENT_CONNECTED"}`), a cheap way to see whether anything new has happened.
+
+A Teleport connection is an entry with `category` "VPN", `event` "TELEPORT_CLIENT_CONNECTED" (`title_raw` "Teleport Client Connected", `type` "VPN_CLIENT_CONNECTION", `subcategory` "SYSTEM_VPN",
+`target` "CLIENT"), a millisecond `timestamp`, and `parameters`: CLIENT (name and id), IP (the tunnel address), SUBNET, NETWORK (id "Teleport", `vpn_type` "wireguard-teleport-server" - not a
+real network id, so Teleport is not in `networkconf`), WAN_ID, and VPN_SERVER_ADDRESS (the public address: hide it). Other entries in the same log, such as "Blocked by Firewall" and
+policy-based-routing starts and stops, carry the same shape.
+
+The disconnect is a second entry: `event` "TELEPORT_CLIENT_DISCONNECTED" (`title_raw` "Teleport Client Disconnected"), with the same `parameters` plus DURATION (`id` is the seconds connected, as text, `name`
+like "52s"), DATA_UP and DATA_DOWN (`id` is the bytes, as text, `name` like "670.48 KB"). Entries come newest first. **The controller notices a disconnect about 30 seconds after the client has gone**
+(a disconnect logged at 22:28:52 for a client that had hung up some seconds earlier), so a *User Disconnected* trigger is that much later than the real disconnect, and it cannot be quicker.
+
+**Measured on a UCG Fiber by a tester (WireGuard, 3.14.02):** about 2.5 seconds from connecting to the Event Log line, and about a minute from disconnecting to the disconnect line. The README, the
+testing guide and the trigger help text still say a disconnect is announced "within about half a minute"; correct them to "up to about a minute" with the next build (Teleport stays at about 30 seconds).
+
+Not available on this version: `GET .../system-log/filter-data` (405, probably needs a POST) and the older `stat/event` list (404). Still to see: what a WireGuard, L2TP or OpenVPN connection looks like
+in this log (its event names are not known yet).
+
+## Done in 3.15.04: discovery no longer duplicates a network that has a switch
+
+*Discover Networks / VLANs* skips an ordinary network that already has a *UniFi Network Switch*, instead of making a read-only copy beside it (found while testing Teleport).
+
+## Done in 3.15.03: Teleport VPN users
+
+A **UniFi Teleport VPN** device (made by *Discover Networks / VLANs* when Teleport is on, or by hand) shows who is connected, since when, and the last session's length and data, read from the
+controller's system log about every 20 seconds, and the existing *VPN: User Connected* / *User Disconnected* triggers work with it. The first read looks a day back and announces nothing. UniFi
+notices a disconnect about 30 seconds late, which is its own delay. Read-only mode now lets the two system-log questions through (they only read). The release file is named
+`UniFi.indigoPlugin.<version>.zip`.
+
+## Done in 3.15.02: a system-log diagnostic for Teleport
+
+The plugin's first menu item, **Plugins > UniFi > Diagnostic: look for Teleport and VPN entries in the controller's system log**, asks the controller for the last 30 minutes of the log
+the UniFi *Logs* page shows (five ways, since the address could not be confirmed from outside) and logs what comes back, with a redacted sample. Teleport VPN users (built in 3.15.03) rests
+on what it showed. Numbered 3.15.02 because it is a further build of 3.15.01's Teleport diagnostic.
+
+## Done in 3.15.01: a Teleport diagnostic, and a release file named with its version
+
+*Capture controller messages* now also logs VPN-user records for a network the plugin has no device for (Teleport has none), so a Teleport feature can be built on what the
+controller sends. The release file is named with its version (`UniFi.indigoPlugin.X.YY.ZZ.zip`) so a browser cannot reuse an older copy of `UniFi.indigoPlugin.zip` (a
+tester installed 3.12.28 by mistake that way).
+
+## Done in 3.14.02: VPN users, zone names, speed-test trigger, doorbell
+
+Who is connected to a VPN server (states, *User Connected* / *User Disconnected* triggers) - seen live on a UCG Fiber with a tester's WireGuard connection, not yet
+on a UDM Pro. Firewall zone names on network, VPN, switch and WAN devices and on firewall policies - confirmed on a UDM Pro and a UCG Fiber. The speed-test trigger now
+fires for the first test on a gateway that has never run one (issue #11). One doorbell press is one ring even when Protect reports it as two events.
+
 ## Contributions: Ghawken's PR #1 (split into #4-#9) and issue #2 (simons-plugins)
 
 Taken in 3.12.28: masked WebSocket pings (the cause of the once-a-minute Protect reconnects),
@@ -49,7 +118,7 @@ paused/resumed). Still to do: allow a site-to-site VPN and a "vlan-only" network
 Read-only **UniFi WAN Connection** devices (active / standby / offline, latency, availability, uptime, rate), three
 triggers, an immediate refresh on a failover event, and speed-test states on the gateway device. Done since: speed-test units confirmed
 (Mbps) and a "Run speed test" action (3.12.51). Done in 3.12.55: each connection's firewall zone name (a UDM Pro's zones are Internal, External, Gateway, VPN, Hotspot and DMZ; its VPN *connections* sit in External
-while its VPN *servers* sit in VPN). Its zone list is read two ways (the app's own address, then the official API's) - neither confirmed on a controller yet.
+while its VPN *servers* sit in VPN). Its zone list is read two ways (the app's own address, then the official API's) - the app's own address is confirmed on a UDM Pro and a UCG Fiber (the official-API fallback has not been needed).
 
 ## Done in 3.12.36 (requested in issue #11): networks and VLANs
 
